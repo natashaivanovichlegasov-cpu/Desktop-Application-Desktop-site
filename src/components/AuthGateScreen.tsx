@@ -302,10 +302,23 @@ export function AuthGateScreen({
                     />
                   </div>
 
-                  <p className="rounded-lg border border-amber-400/25 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-100">
-                    Importante: sua senha não é salva em nenhum servidor. Se ela for
-                    esquecida ou digitada errada, os arquivos criptografados não poderão ser abertos.
-                  </p>
+                  <div
+                    role="alert"
+                    className="flex items-start gap-2.5 rounded-xl border border-amber-400/40 bg-amber-500/12 px-3.5 py-2.5 text-[11px] leading-relaxed text-amber-100"
+                  >
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+                    <div>
+                      <p className="font-semibold text-amber-200">
+                        Atenção: senha irrecuperável
+                      </p>
+                      <p className="mt-0.5">
+                        É impossível resgatar a senha original caso ela seja perdida ou esquecida.
+                        Nem mesmo o burocrata, administradores ou programadores têm acesso à sua
+                        senha ou aos seus arquivos. Conforme a <strong>LGPD</strong>, seus dados
+                        são restritos exclusivamente a você.
+                      </p>
+                    </div>
+                  </div>
 
                   <div className="flex items-center gap-2 pt-1">
                     <button
