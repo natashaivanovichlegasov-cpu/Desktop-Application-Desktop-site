@@ -278,6 +278,7 @@ export function AuthGateScreen({
                         type="button"
                         onClick={() => setShowPassword((prev) => !prev)}
                         className="absolute top-1/2 right-2.5 -translate-y-1/2 rounded p-1 text-slate-400 hover:text-slate-200"
+                        aria-label={showPassword ? 'Ocultar senha' : 'Mostrar senha'}
                         title={showPassword ? 'Ocultar senha' : 'Mostrar senha'}
                       >
                         {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
@@ -428,6 +429,7 @@ export function AuthGateScreen({
                       type="button"
                       onClick={() => setShowPassword((prev) => !prev)}
                       className="absolute top-1/2 right-2.5 -translate-y-1/2 rounded p-1 text-slate-400 hover:text-slate-200"
+                      aria-label={showPassword ? 'Ocultar senha' : 'Mostrar senha'}
                       title={showPassword ? 'Ocultar senha' : 'Mostrar senha'}
                     >
                       {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}

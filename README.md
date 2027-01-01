@@ -119,11 +119,23 @@ O servidor (`server.ts`) serve o aplicativo React/Vite na porta `3000` e disponi
 
 ---
 
+## Segurança, Qualidade & Testes
+
+- **Helmet (`serverSecurity.ts`)**: cabeçalhos HTTP de segurança (`Content-Security-Policy`, `X-Content-Type-Options`, `Referrer-Policy`, `Cross-Origin-Opener-Policy`, `Permissions-Policy` e `HSTS` em produção), compatíveis com pré-visualização em iframe e popup do Google Sign-In, além de limite de taxa (`60 req/min`) em `/api/dictionary`.
+- **Vitest (`vitest.config.ts`)**: testes unitários e de segurança cobrindo criptografia AES-256-GCM/PBKDF2, sanitização HTML (proteção contra scripts e estilos inseguros), validação de URLs, confinamento de caminhos, cabeçalhos Helmet, rate limiting e isolamento da galeria por usuário.
+- **Playwright (`playwright.config.ts`)**: testes automatizados E2E/HTTP validando cabeçalhos de segurança, favicon, metadados, bloqueio de *path traversal* em `/music` e validação de entrada em `/api/dictionary`.
+- **Lighthouse CI (`.lighthouserc.json`)**: auditoria automatizada de acessibilidade, boas práticas, SEO e desempenho com metas configuradas para CI.
+
+---
+
 ## Scripts Disponíveis
 
 ```bash
-npm run dev     # Inicia o servidor Express + Vite em desenvolvimento (porta 3000)
-npm run build   # Gera o build de produção em dist/
-npm run start   # Executa o servidor de produção
-npm run lint    # Validação de tipos TypeScript (tsc --noEmit)
+npm run dev       # Inicia o servidor Express + Vite em desenvolvimento (porta 3000)
+npm run build     # Gera o build de produção em dist/
+npm run start     # Executa o servidor de produção
+npm run lint      # Validação de tipos TypeScript (tsc --noEmit)
+npm run test      # Executa testes unitários e de segurança (Vitest)
+npm run test:e2e  # Executa testes HTTP/E2E de segurança (Playwright)
+npm run lhci      # Executa auditoria Lighthouse CI (.lighthouserc.json)
 ```

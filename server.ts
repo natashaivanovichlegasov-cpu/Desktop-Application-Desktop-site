@@ -3,6 +3,15 @@ import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { createServer as createViteServer, type ViteDevServer } from 'vite';
+import {
+  createHelmetMiddleware,
+  createRateLimiter,
+  isInsideRoot,
+  isSafeMusicRelPath,
+  parseDicionarioAbertoXml,
+  permissionsPolicyMiddleware,
+  type DictApiEntry,
+} from './serverSecurity.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -18,33 +27,6 @@ interface RepoMusicTrack {
   fileName: string;
   url: string;
   sizeBytes: number;
-}
-
-function isInsideRoot(target: string, root: string): boolean {
-  const rel = path.relative(root, target);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
-}
-
-function decodePathSafely(raw: string): string | null {
-  try {
-    return decodeURIComponent(raw);
-  } catch {
-    return null;
-  }
-}
-
-function toSafeText(raw: string, maxLen: number): string {
-  return raw
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, maxLen);
 }
 
 function scanMusicDir(dir: string, relParts: string[], depth: number, out: RepoMusicTrack[]) {
@@ -85,66 +67,19 @@ function scanMusicDir(dir: string, relParts: string[], depth: number, out: RepoM
   }
 }
 
-interface DictApiSense {
-  meaning: string;
-  register?: string;
-}
-
-interface DictApiEntry {
-  word: string;
-  partOfSpeech: string;
-  etymology: string;
-  definitions: DictApiSense[];
-  source: 'dicionario-aberto';
-}
-
-function parseDicionarioAbertoXml(xml: string, fallbackWord: string): DictApiEntry[] {
-  const entries: DictApiEntry[] = [];
-  const entryMatches =
-    xml.match(/<entry\b[^>]*>[\s\S]*?<\/entry>/gi) ?? (xml.includes('<sense') ? [xml] : []);
-  for (const block of entryMatches.slice(0, 6)) {
-    const formMatch = block.match(/<orth[^>]*>([\s\S]*?)<\/orth>/i);
-    const word = toSafeText(formMatch?.[1] ?? fallbackWord, 80) || fallbackWord;
-    const gramMatch = block.match(/<gramGrp[^>]*>([\s\S]*?)<\/gramGrp>/i);
-    const partOfSpeech = toSafeText(gramMatch?.[1] ?? '', 80) || 'verbete';
-    const etymMatch = block.match(/<etym[^>]*>([\s\S]*?)<\/etym>/i);
-    const etymology = toSafeText(etymMatch?.[1] ?? '', 400);
-    const senseMatches = block.match(/<sense\b[^>]*>[\s\S]*?<\/sense>/gi) ?? [];
-    const definitions: DictApiSense[] = [];
-    for (const senseBlock of senseMatches.slice(0, 12)) {
-      const usgMatch = senseBlock.match(/<usg[^>]*>([\s\S]*?)<\/usg>/i);
-      const register = usgMatch ? toSafeText(usgMatch[1], 60) : '';
-      const defMatch = senseBlock.match(/<def[^>]*>([\s\S]*?)<\/def>/i);
-      if (!defMatch) continue;
-      const rawLines = defMatch[1]
-        .split(/\n+/)
-        .map((l) => toSafeText(l, 500))
-        .filter(Boolean);
-      const meaning = rawLines
-        .join(' ')
-        .replace(/_([^_]+)_/g, '$1')
-        .replace(/\s*;\s*$/, '')
-        .trim();
-      if (meaning) {
-        definitions.push(register ? { meaning, register } : { meaning });
-      }
-    }
-    if (definitions.length > 0) {
-      entries.push({
-        word,
-        partOfSpeech,
-        etymology,
-        definitions,
-        source: 'dicionario-aberto',
-      });
-    }
-  }
-  return entries;
-}
-
 async function start() {
   const app = express();
   app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+
+  // HTTP security headers powered by Helmet + Permissions-Policy
+  app.use(createHelmetMiddleware(IS_PROD));
+  app.use(permissionsPolicyMiddleware);
+
+  const dictionaryRateLimit = createRateLimiter({
+    windowMs: 60 * 1000,
+    maxRequests: 60,
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'wazzima-desktop' });
@@ -165,13 +100,8 @@ async function start() {
         res.status(405).type('text/plain').send('Method Not Allowed');
         return;
       }
-      const decoded = decodePathSafely(req.path || '/');
-      if (!decoded || decoded.includes('\0') || !/\.mp3$/i.test(decoded)) {
-        res.status(404).type('text/plain').send('Not Found');
-        return;
-      }
-      const rel = decoded.replace(/^\/+/, '').replace(/\\/g, '/');
-      if (rel.split('/').some((seg) => !seg || seg === '.' || seg === '..' || seg.startsWith('.'))) {
+      const rel = isSafeMusicRelPath(req.path || '/');
+      if (!rel) {
         res.status(404).type('text/plain').send('Not Found');
         return;
       }
@@ -202,7 +132,7 @@ async function start() {
   >();
   const DICT_CACHE_TTL_MS = 15 * 60 * 1000;
 
-  app.get('/api/dictionary', async (req, res) => {
+  app.get('/api/dictionary', dictionaryRateLimit, async (req, res) => {
     const rawWord = typeof req.query.word === 'string' ? req.query.word.trim().toLowerCase() : '';
     const cleanedWord = rawWord.replace(/[^\p{L}-]/gu, '').slice(0, 60);
     if (!cleanedWord) {

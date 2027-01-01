@@ -334,7 +334,7 @@ export function DocsEditorWindow({
   useEffect(() => {
     if (!activeDoc || !editorRef.current) return;
     if (lastLoadedDocIdRef.current !== activeDoc.id) {
-      editorRef.current.innerHTML = activeDoc.contentHtml || '<p><br></p>';
+      editorRef.current.innerHTML = sanitizeDocHtml(activeDoc.contentHtml || '<p><br></p>');
       lastLoadedDocIdRef.current = activeDoc.id;
     }
   }, [activeDoc]);
@@ -759,8 +759,9 @@ export function DocsEditorWindow({
 
   const handleRestoreSnapshot = (rev: DocRevision) => {
     if (!editorRef.current) return;
-    editorRef.current.innerHTML = rev.contentHtml;
-    updateActiveDoc((d) => ({ ...d, contentHtml: rev.contentHtml }));
+    const safeHtml = sanitizeDocHtml(rev.contentHtml);
+    editorRef.current.innerHTML = safeHtml;
+    updateActiveDoc((d) => ({ ...d, contentHtml: safeHtml }));
     flash('ok', `Restaurada versão "${rev.label}".`);
   };
 

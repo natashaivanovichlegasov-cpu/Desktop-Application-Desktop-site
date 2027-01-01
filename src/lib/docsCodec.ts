@@ -470,9 +470,24 @@ export function sanitizeDocHtml(rawHtml: string): string {
         name === 'srcdoc' ||
         name === 'formaction' ||
         name === 'xlink:href' ||
-        name === 'action'
+        name === 'action' ||
+        name === 'background' ||
+        name === 'poster' ||
+        name === 'data' ||
+        name === 'ping'
       ) {
         el.removeAttribute(attr.name);
+      } else if (name === 'style') {
+        const cleanedStyle = stripControlChars(attr.value).toLowerCase();
+        if (
+          cleanedStyle.includes('expression(') ||
+          cleanedStyle.includes('javascript:') ||
+          cleanedStyle.includes('vbscript:') ||
+          cleanedStyle.includes('url(') ||
+          cleanedStyle.includes('@import')
+        ) {
+          el.removeAttribute(attr.name);
+        }
       } else if (name === 'href') {
         if (!isSafeUrl(attr.value, false)) {
           el.removeAttribute(attr.name);
@@ -483,6 +498,9 @@ export function sanitizeDocHtml(rawHtml: string): string {
         }
       }
     });
+    if (tag === 'a' && el.getAttribute('target')?.toLowerCase() === '_blank') {
+      el.setAttribute('rel', 'noopener noreferrer');
+    }
   });
   return parsed.body.innerHTML || '<p><br></p>';
 }
@@ -498,7 +516,8 @@ export function loadStoredDocs(): TextDocument[] {
       .map((d) => ({
         ...d,
         title: typeof d.title === 'string' && d.title.trim() ? d.title : 'Documento sem título',
-        contentHtml: typeof d.contentHtml === 'string' ? d.contentHtml : '<p><br></p>',
+        contentHtml:
+          typeof d.contentHtml === 'string' ? sanitizeDocHtml(d.contentHtml) : '<p><br></p>',
         pageSize: d.pageSize in DOC_PAGE_SIZES ? d.pageSize : 'a4',
         orientation: d.orientation === 'landscape' ? 'landscape' : 'portrait',
         marginPreset: d.marginPreset in DOC_MARGIN_PRESETS ? d.marginPreset : 'normal',
@@ -507,7 +526,13 @@ export function loadStoredDocs(): TextDocument[] {
         showPageNumbers: d.showPageNumbers !== false,
         zoom: typeof d.zoom === 'number' ? Math.max(50, Math.min(200, d.zoom)) : 100,
         comments: Array.isArray(d.comments) ? d.comments : [],
-        revisions: Array.isArray(d.revisions) ? d.revisions : [],
+        revisions: Array.isArray(d.revisions)
+          ? d.revisions.map((r) =>
+              r && typeof r === 'object' && typeof r.contentHtml === 'string'
+                ? { ...r, contentHtml: sanitizeDocHtml(r.contentHtml) }
+                : r
+            )
+          : [],
         starred: Boolean(d.starred),
         pageColor: typeof d.pageColor === 'string' ? d.pageColor : '#ffffff',
         columns: d.columns === 2 ? 2 : 1,
