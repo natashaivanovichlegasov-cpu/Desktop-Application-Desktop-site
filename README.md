@@ -91,51 +91,63 @@ Conta com autenticação **Google Sign-In**, personalização individual persist
 
 ## Servidor Express & Rotas de API
 
-O servidor (`server.ts`) serve o aplicativo React/Vite na porta `3000` e disponibiliza:
+O servidor (`server.ts`) serve o aplicativo React/Vite na porta `3000` com proteção Helmet (`serverSecurity.ts`) e disponibiliza:
 - `GET /api/health` — verificação de disponibilidade do serviço.
 - `GET /api/music` — listagem das faixas `.mp3` disponíveis em `public/music`.
-- `GET /music/*.mp3` — reprodução estática segura de faixas de áudio.
-- `GET /api/dictionary?word=...` — consulta com cache ao Dicionário Aberto para o aplicativo Dicionário.
+- `GET /music/*.mp3` — reprodução estática segura de faixas de áudio (com bloqueio de *path traversal*, bytes nulos, dotfiles e extensões não-`.mp3`).
+- `GET /api/dictionary?word=...` — consulta com cache e limite de taxa (`60 req/min` por IP) ao Dicionário Aberto para o aplicativo Dicionário.
 
 ---
 
 ## Estrutura Principal do Projeto
 
 ```text
-├── public/                 # Recursos estáticos (favicon, músicas, WebAssembly)
+├── public/                     # Recursos estáticos (favicon, músicas, WebAssembly)
 ├── src/
-│   ├── assets/images/      # Papéis de parede e emblema do sistema
-│   ├── components/         # Aplicativos desktop, shell, login e janelas
-│   ├── lib/                # Firebase, criptografia (cryptoBox), galeria local, aparência e motores
-│   ├── services/           # Sincronização Firestore com envelope criptografado
-│   ├── types/              # Tipagens TypeScript do desktop
-│   ├── App.tsx             # Shell principal, autenticação Google e gerenciamento de janelas
-│   └── index.css           # Estilos globais Tailwind CSS v4 e variáveis de aparência
-├── firebase-blueprint.json # Esquema das coleções Firestore
-├── firestore.rules         # Regras de segurança publicadas no Firebase
-├── security_spec.md        # Especificação de segurança e invariantes do banco
-└── server.ts               # Servidor Express + Vite (dev) / arquivos estáticos (prod)
+│   ├── assets/images/          # Papéis de parede e emblema do sistema
+│   ├── components/             # Aplicativos desktop, shell, login e janelas
+│   ├── lib/                    # Firebase, criptografia (cryptoBox), sanitização (docsCodec), galeria local e motores
+│   ├── services/               # Sincronização Firestore com envelope criptografado
+│   ├── types/                  # Tipagens TypeScript do desktop
+│   ├── App.tsx                 # Shell principal, autenticação Google e gerenciamento de janelas
+│   └── index.css               # Estilos globais Tailwind CSS v4 e variáveis de aparência
+├── tests/
+│   ├── unit/                   # Testes unitários e de segurança (Vitest)
+│   └── e2e/                    # Testes HTTP/E2E de segurança (Playwright)
+├── .lighthouserc.json          # Metas e configuração do Lighthouse CI
+├── firebase-blueprint.json     # Esquema das coleções Firestore
+├── firestore.rules             # Regras de segurança publicadas no Firebase
+├── playwright.config.ts        # Configuração do Playwright
+├── security_spec.md            # Especificação de segurança e invariantes do banco
+├── server.ts                   # Servidor Express + Vite (dev) / arquivos estáticos (prod)
+├── serverSecurity.ts           # Helmet, Permissions-Policy, rate limiter e validações de caminho/XML
+├── vitest.config.ts            # Configuração do Vitest
+└── walkthrough.md              # Resumo de segurança e verificação dos testes
 ```
 
 ---
 
 ## Segurança, Qualidade & Testes
 
-- **Helmet (`serverSecurity.ts`)**: cabeçalhos HTTP de segurança (`Content-Security-Policy`, `X-Content-Type-Options`, `Referrer-Policy`, `Cross-Origin-Opener-Policy`, `Permissions-Policy` e `HSTS` em produção), compatíveis com pré-visualização em iframe e popup do Google Sign-In, além de limite de taxa (`60 req/min`) em `/api/dictionary`.
-- **Vitest (`vitest.config.ts`)**: testes unitários e de segurança cobrindo criptografia AES-256-GCM/PBKDF2, sanitização HTML (proteção contra scripts e estilos inseguros), validação de URLs, confinamento de caminhos, cabeçalhos Helmet, rate limiting e isolamento da galeria por usuário.
-- **Playwright (`playwright.config.ts`)**: testes automatizados E2E/HTTP validando cabeçalhos de segurança, favicon, metadados, bloqueio de *path traversal* em `/music` e validação de entrada em `/api/dictionary`.
-- **Lighthouse CI (`.lighthouserc.json`)**: auditoria automatizada de acessibilidade, boas práticas, SEO e desempenho com metas configuradas para CI.
+- **Helmet (`serverSecurity.ts`)**: cabeçalhos HTTP de segurança (`Content-Security-Policy`, `X-Content-Type-Options`, `Referrer-Policy`, `Cross-Origin-Opener-Policy`, `Permissions-Policy` e `HSTS` em produção), compatíveis com pré-visualização em iframe e popup do Google Sign-In, além de limite de taxa (`60 req/min` por IP) em `/api/dictionary`.
+- **Proteção contra conteúdo inseguro (Writer & Vite)**: `sanitizeDocHtml` remove scripts, tags perigosas, eventos inline e estilos inseguros tanto ao carregar documentos/revisões quanto antes de renderizá-los no editor, e aplica `rel="noopener noreferrer"` em links externos. O Vite bloqueia o acesso direto a `.env*`, regras `.rules`, `server.ts`, `serverSecurity.ts` e arquivos de configuração/teste.
+- **Vitest (`vitest.config.ts`)**: **15 testes aprovados** (4 arquivos) cobrindo criptografia AES-256-GCM/PBKDF2 (12+ caracteres, senha incorreta, adulteração de ciphertext), sanitização HTML, validação de URLs, confinamento de caminhos, cabeçalhos Helmet, rate limiting e isolamento da galeria por conta Google.
+- **Playwright (`playwright.config.ts`)**: **4 testes HTTP aprovados** validando cabeçalhos Helmet, remoção de `X-Powered-By`, favicon, metadados, bloqueio de *path traversal* em `/music` e validação de entrada em `/api/dictionary`. O teste visual com navegador está pronto para execução em ambientes com Chromium instalado.
+- **Lighthouse CI (`.lighthouserc.json`)**: auditoria automatizada de acessibilidade, boas práticas, SEO e desempenho (com `aria-label` nos controles de visibilidade de senha, `theme-color` e `robots` configurados).
+- **Auditoria de dependências (`bun audit`)**: 612 pacotes verificados, **0 vulnerabilidades** conhecidas.
+- **Relatório completo**: consulte [`walkthrough.md`](./walkthrough.md) e [`security_spec.md`](./security_spec.md).
 
 ---
 
 ## Scripts Disponíveis
 
 ```bash
-npm run dev       # Inicia o servidor Express + Vite em desenvolvimento (porta 3000)
-npm run build     # Gera o build de produção em dist/
-npm run start     # Executa o servidor de produção
-npm run lint      # Validação de tipos TypeScript (tsc --noEmit)
-npm run test      # Executa testes unitários e de segurança (Vitest)
-npm run test:e2e  # Executa testes HTTP/E2E de segurança (Playwright)
-npm run lhci      # Executa auditoria Lighthouse CI (.lighthouserc.json)
+npm run dev         # Inicia o servidor Express + Vite em desenvolvimento (porta 3000)
+npm run build       # Gera o build de produção em dist/
+npm run start       # Executa o servidor de produção
+npm run lint        # Validação de tipos TypeScript (tsc --noEmit)
+npm run test        # Executa testes unitários e de segurança (Vitest)
+npm run test:watch  # Executa o Vitest em modo observação
+npm run test:e2e    # Executa testes HTTP/E2E de segurança (Playwright)
+npm run lhci        # Executa auditoria Lighthouse CI (.lighthouserc.json)
 ```
