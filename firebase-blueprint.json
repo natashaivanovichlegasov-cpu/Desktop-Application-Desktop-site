@@ -1,0 +1,277 @@
+{
+  "entities": {
+    "EncryptionProfile": {
+      "title": "EncryptionProfile",
+      "description": "Configuração de criptografia ponta-a-ponta escolhida pelo usuário no primeiro login (sem armazenar a senha).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "saltBase64": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "iterations": {
+          "type": "integer"
+        },
+        "verifierIv": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "verifierCiphertext": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "enabled", "createdAt", "updatedAt"]
+    },
+    "DesktopSettings": {
+      "title": "DesktopSettings",
+      "description": "Preferências individuais do Wazzima Desktop (em claro ou criptografadas em AES-256-GCM).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "encrypted": {
+          "type": "boolean"
+        },
+        "iv": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "ciphertext": {
+          "type": "string",
+          "maxLength": 120000
+        },
+        "theme": {
+          "type": "string",
+          "enum": ["dark", "light"]
+        },
+        "wallpaper": {
+          "type": "string",
+          "enum": ["horizon", "studio", "slate", "midnight"]
+        },
+        "databaseLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "iconCoordsJson": {
+          "type": "string",
+          "maxLength": 16000
+        },
+        "appearanceJson": {
+          "type": "string",
+          "maxLength": 16000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "databaseLabel", "createdAt", "updatedAt"]
+    },
+    "PaintAsset": {
+      "title": "PaintAsset",
+      "description": "Desenho JSON salvo pelo Paint do Wazzima Desktop na nuvem (suporta criptografia AES-256-GCM).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "encrypted": {
+          "type": "boolean"
+        },
+        "iv": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "ciphertext": {
+          "type": "string",
+          "maxLength": 750000
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "category": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "width": {
+          "type": "integer"
+        },
+        "height": {
+          "type": "integer"
+        },
+        "sizeBytes": {
+          "type": "integer"
+        },
+        "payloadJson": {
+          "type": "string",
+          "maxLength": 700000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "sizeBytes", "createdAt", "updatedAt"]
+    },
+    "CloudNote": {
+      "title": "CloudNote",
+      "description": "Nota ou rascunho de texto sincronizado pelo usuário (suporta criptografia AES-256-GCM).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "encrypted": {
+          "type": "boolean"
+        },
+        "iv": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "ciphertext": {
+          "type": "string",
+          "maxLength": 320000
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "body": {
+          "type": "string",
+          "maxLength": 200000
+        },
+        "category": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "createdAt", "updatedAt"]
+    },
+    "CloudBackup": {
+      "title": "CloudBackup",
+      "description": "Backup de dados de aplicativos desktop salvo na nuvem pelo usuário (suporta criptografia AES-256-GCM).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "encrypted": {
+          "type": "boolean"
+        },
+        "iv": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "ciphertext": {
+          "type": "string",
+          "maxLength": 750000
+        },
+        "appKind": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "payloadJson": {
+          "type": "string",
+          "maxLength": 700000
+        },
+        "sizeBytes": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "sizeBytes", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/encryption/{profileId}": {
+      "schema": { "$ref": "#/entities/EncryptionProfile" },
+      "description": "Perfil de criptografia do usuário (salt, iterações PBKDF2 e verificador AES-GCM, nunca a senha)."
+    },
+    "/users/{userId}/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/DesktopSettings" },
+      "description": "Preferências individuais do desktop do usuário."
+    },
+    "/users/{userId}/paintAssets/{assetId}": {
+      "schema": { "$ref": "#/entities/PaintAsset" },
+      "description": "Desenhos JSON do Paint salvos pelo usuário."
+    },
+    "/users/{userId}/cloudNotes/{noteId}": {
+      "schema": { "$ref": "#/entities/CloudNote" },
+      "description": "Notas e rascunhos salvos na nuvem pelo usuário."
+    },
+    "/users/{userId}/cloudBackups/{backupId}": {
+      "schema": { "$ref": "#/entities/CloudBackup" },
+      "description": "Backups de projetos e estado local dos aplicativos desktop."
+    }
+  }
+}

@@ -1,0 +1,240 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isVerifiedUser() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidOwnerField(data, userId) {
+      return data.ownerId is string
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == userId;
+    }
+
+    function isValidEncryptionProfile(data, userId) {
+      return isValidOwnerField(data, userId)
+        && data.enabled is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && (
+          (data.enabled == false
+            && !('saltBase64' in data)
+            && !('iterations' in data)
+            && !('verifierIv' in data)
+            && !('verifierCiphertext' in data))
+          || (data.enabled == true
+            && data.saltBase64 is string && data.saltBase64.size() >= 16 && data.saltBase64.size() <= 128
+            && data.iterations is int && data.iterations >= 100000 && data.iterations <= 600000
+            && data.verifierIv is string && data.verifierIv.size() >= 8 && data.verifierIv.size() <= 64
+            && data.verifierCiphertext is string && data.verifierCiphertext.size() >= 16 && data.verifierCiphertext.size() <= 512)
+        );
+    }
+
+    function isValidDesktopSettings(data, userId) {
+      return isValidOwnerField(data, userId)
+        && data.databaseLabel is string
+        && data.databaseLabel.size() >= 1
+        && data.databaseLabel.size() <= 64
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && (
+          ('encrypted' in data && data.encrypted == true
+            && data.iv is string && data.iv.size() >= 8 && data.iv.size() <= 64
+            && data.ciphertext is string && data.ciphertext.size() >= 1 && data.ciphertext.size() <= 120000)
+          || ((!('encrypted' in data) || data.encrypted == false)
+            && data.theme is string && data.theme in ['dark', 'light']
+            && data.wallpaper is string && data.wallpaper in ['horizon', 'studio', 'slate', 'midnight']
+            && (!('iconCoordsJson' in data) || (data.iconCoordsJson is string && data.iconCoordsJson.size() <= 16000))
+            && (!('appearanceJson' in data) || (data.appearanceJson is string && data.appearanceJson.size() <= 16000)))
+        );
+    }
+
+    function isValidPaintAsset(data, userId) {
+      return isValidOwnerField(data, userId)
+        && data.sizeBytes is int
+        && data.sizeBytes >= 0
+        && data.sizeBytes <= 750000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && (
+          ('encrypted' in data && data.encrypted == true
+            && data.iv is string && data.iv.size() >= 8 && data.iv.size() <= 64
+            && data.ciphertext is string && data.ciphertext.size() >= 1 && data.ciphertext.size() <= 750000)
+          || ((!('encrypted' in data) || data.encrypted == false)
+            && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+            && data.description is string && data.description.size() <= 300
+            && data.category is string && data.category.size() >= 1 && data.category.size() <= 40
+            && data.width is int && data.width >= 16 && data.width <= 8192
+            && data.height is int && data.height >= 16 && data.height <= 8192
+            && data.payloadJson is string && data.payloadJson.size() <= 700000)
+        );
+    }
+
+    function isValidCloudNote(data, userId) {
+      return isValidOwnerField(data, userId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && (
+          ('encrypted' in data && data.encrypted == true
+            && data.iv is string && data.iv.size() >= 8 && data.iv.size() <= 64
+            && data.ciphertext is string && data.ciphertext.size() >= 1 && data.ciphertext.size() <= 320000)
+          || ((!('encrypted' in data) || data.encrypted == false)
+            && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+            && data.body is string && data.body.size() <= 200000
+            && data.category is string && data.category.size() >= 1 && data.category.size() <= 40)
+        );
+    }
+
+    function isValidCloudBackup(data, userId) {
+      return isValidOwnerField(data, userId)
+        && data.sizeBytes is int
+        && data.sizeBytes >= 0
+        && data.sizeBytes <= 750000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && (
+          ('encrypted' in data && data.encrypted == true
+            && data.iv is string && data.iv.size() >= 8 && data.iv.size() <= 64
+            && data.ciphertext is string && data.ciphertext.size() >= 1 && data.ciphertext.size() <= 750000)
+          || ((!('encrypted' in data) || data.encrypted == false)
+            && data.appKind is string && data.appKind.size() >= 1 && data.appKind.size() <= 40
+            && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
+            && data.payloadJson is string && data.payloadJson.size() <= 700000)
+        );
+    }
+
+    match /users/{userId}/encryption/{profileId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(profileId) && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidId(profileId)
+        && isValidEncryptionProfile(incoming(), userId)
+        && incoming().keys().hasAll(['ownerId', 'enabled', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['ownerId', 'enabled', 'saltBase64', 'iterations', 'verifierIv', 'verifierCiphertext', 'createdAt', 'updatedAt'])
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidId(profileId)
+        && isValidEncryptionProfile(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['enabled', 'saltBase64', 'iterations', 'verifierIv', 'verifierCiphertext', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    match /users/{userId}/settings/{settingId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(settingId) && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidId(settingId)
+        && isValidDesktopSettings(incoming(), userId)
+        && incoming().keys().hasAll(['ownerId', 'databaseLabel', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['ownerId', 'encrypted', 'iv', 'ciphertext', 'theme', 'wallpaper', 'databaseLabel', 'iconCoordsJson', 'appearanceJson', 'createdAt', 'updatedAt'])
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidId(settingId)
+        && isValidDesktopSettings(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['encrypted', 'iv', 'ciphertext', 'theme', 'wallpaper', 'databaseLabel', 'iconCoordsJson', 'appearanceJson', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(userId) && isValidId(settingId) && existing().ownerId == request.auth.uid;
+    }
+
+    match /users/{userId}/paintAssets/{assetId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(assetId) && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidId(assetId)
+        && isValidPaintAsset(incoming(), userId)
+        && incoming().keys().hasAll(['ownerId', 'sizeBytes', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['ownerId', 'encrypted', 'iv', 'ciphertext', 'title', 'description', 'category', 'width', 'height', 'sizeBytes', 'payloadJson', 'createdAt', 'updatedAt'])
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidId(assetId)
+        && isValidPaintAsset(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['encrypted', 'iv', 'ciphertext', 'title', 'description', 'category', 'width', 'height', 'sizeBytes', 'payloadJson', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(userId) && isValidId(assetId) && existing().ownerId == request.auth.uid;
+    }
+
+    match /users/{userId}/cloudNotes/{noteId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(noteId) && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidId(noteId)
+        && isValidCloudNote(incoming(), userId)
+        && incoming().keys().hasAll(['ownerId', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['ownerId', 'encrypted', 'iv', 'ciphertext', 'title', 'body', 'category', 'createdAt', 'updatedAt'])
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidId(noteId)
+        && isValidCloudNote(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['encrypted', 'iv', 'ciphertext', 'title', 'body', 'category', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(userId) && isValidId(noteId) && existing().ownerId == request.auth.uid;
+    }
+
+    match /users/{userId}/cloudBackups/{backupId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(backupId) && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidId(backupId)
+        && isValidCloudBackup(incoming(), userId)
+        && incoming().keys().hasAll(['ownerId', 'sizeBytes', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['ownerId', 'encrypted', 'iv', 'ciphertext', 'appKind', 'title', 'payloadJson', 'sizeBytes', 'createdAt', 'updatedAt'])
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidId(backupId)
+        && isValidCloudBackup(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['encrypted', 'iv', 'ciphertext', 'appKind', 'title', 'payloadJson', 'sizeBytes', 'updatedAt']);
+      allow delete: if isOwner(userId) && isValidId(userId) && isValidId(backupId) && existing().ownerId == request.auth.uid;
+    }
+  }
+}

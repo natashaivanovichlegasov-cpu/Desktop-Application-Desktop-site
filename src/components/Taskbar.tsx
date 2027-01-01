@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
   Activity,
+  Database,
   Layers,
   LayoutGrid,
   Moon,
@@ -25,6 +26,7 @@ interface TaskbarProps {
   onTaskbarWindowClick: (id: string) => void;
   onShowAllWindows: () => void;
   onOpenTaskManager: () => void;
+  onOpenCloudSync: () => void;
   onToggleTheme: () => void;
 }
 
@@ -40,6 +42,7 @@ export function Taskbar({
   onTaskbarWindowClick,
   onShowAllWindows,
   onOpenTaskManager,
+  onOpenCloudSync,
   onToggleTheme,
 }: TaskbarProps) {
   const [now, setNow] = useState(() => new Date());
@@ -165,6 +168,16 @@ export function Taskbar({
           className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-600 transition-colors hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
         >
           <Layers className="h-4 w-4" />
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenCloudSync}
+          title="Banco Firebase — Don't play fool, Chronus"
+          aria-label="Banco Firebase"
+          className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-600 transition-colors hover:bg-slate-200/80 hover:text-sky-600 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-sky-400"
+        >
+          <Database className="h-4 w-4" />
         </button>
 
         <button

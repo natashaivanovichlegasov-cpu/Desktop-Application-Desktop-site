@@ -61,6 +61,10 @@ const APP_ALIASES: Record<string, WindowKind> = {
   taskmanager: 'taskmanager',
   propriedades: 'properties',
   properties: 'properties',
+  cloud: 'cloudsync',
+  firebase: 'cloudsync',
+  chronus: 'cloudsync',
+  db: 'cloudsync',
 };
 
 const INITIAL_LINES: LogLine[] = [

@@ -8,6 +8,7 @@ import {
   RotateCcw,
   Terminal,
 } from 'lucide-react';
+import { AuthGateScreen, type AuthGatePhase } from './components/AuthGateScreen';
 import { DesktopMenus } from './components/DesktopMenus';
 import { DesktopWindow } from './components/DesktopWindow';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -16,9 +17,34 @@ import { GlobalSearchPopup } from './components/GlobalSearchPopup';
 import { renderShortcutIcon, renderWindowIcon } from './components/ShortcutIconGraphic';
 import { Taskbar, type TaskbarMenuId } from './components/Taskbar';
 import { UnsavedChangesModal } from './components/UnsavedChangesModal';
+import { onAuthStateChanged, type User } from 'firebase/auth';
 import { DEFAULT_DESKTOP_SHORTCUTS, WALLPAPERS } from './lib/assets';
-import { applyAppearanceToDocument, useAppearancePrefs } from './lib/appearanceStore';
+import {
+  applyAppearanceToDocument,
+  sanitizeAppearance,
+  updateAppearancePrefs,
+  useAppearancePrefs,
+} from './lib/appearanceStore';
+import {
+  createEncryptionSetup,
+  unlockWithPassword,
+} from './lib/cryptoBox';
+import {
+  auth,
+  DATABASE_DISPLAY_NAME,
+  signInWithGoogle,
+  signOutAccount,
+} from './lib/firebase';
+import { setLocalGalleryUserScope } from './lib/localGallery';
 import { logPromptwAction } from './lib/promptwLogger';
+import {
+  encryptExistingPlaintextRecords,
+  loadCloudDesktopSettings,
+  loadEncryptionProfile,
+  saveCloudDesktopSettings,
+  saveEncryptionProfile,
+  type EncryptionProfileRecord,
+} from './services/cloudSyncService';
 import type {
   DesktopIconCoord,
   DesktopWindowState,
@@ -91,10 +117,15 @@ const YouTubeLiveWindow = lazy(() => import('./components/YouTubeLiveWindow'));
 const SourceGameWindow = lazy(() =>
   import('./components/SourceGameWindow').then((m) => ({ default: m.SourceGameWindow }))
 );
+const CloudSyncWindow = lazy(() =>
+  import('./components/CloudSyncWindow').then((m) => ({ default: m.CloudSyncWindow }))
+);
 
-const ICON_COORDS_KEY = 'wazzima_desktop_icon_coords_v1';
-const THEME_KEY = 'wazzima_desktop_theme_v1';
-const WALLPAPER_KEY = 'wazzima_desktop_wallpaper_v1';
+function userStorageKey(uid: string | null, suffix: string): string {
+  if (!uid) return `wazzima_desktop_${suffix}`;
+  const safe = uid.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+  return `wazzima_u_${safe}_${suffix}`;
+}
 
 const WINDOW_DEFAULTS: Record<WindowKind, { title: string; w: number; h: number }> = {
   filebrowser: { title: 'Navegador de Arquivos', w: 1080, h: 680 },
@@ -120,11 +151,12 @@ const WINDOW_DEFAULTS: Record<WindowKind, { title: string; w: number; h: number 
   taskmanager: { title: 'Gerenciador de Tarefas', w: 940, h: 600 },
   console: { title: 'Console do Sistema', w: 880, h: 540 },
   properties: { title: 'Propriedades do Sistema', w: 660, h: 520 },
+  cloudsync: { title: `Banco Firebase — ${DATABASE_DISPLAY_NAME}`, w: 940, h: 640 },
 };
 
-function loadIconCoords(): Record<string, { x: number; y: number }> {
+function loadIconCoordsForUser(uid: string | null): Record<string, { x: number; y: number }> {
   try {
-    const raw = window.localStorage.getItem(ICON_COORDS_KEY);
+    const raw = window.localStorage.getItem(userStorageKey(uid, 'icon_coords_v1'));
     if (!raw) return {};
     const parsed = JSON.parse(raw) as DesktopIconCoord[];
     if (!Array.isArray(parsed)) return {};
@@ -140,16 +172,37 @@ function loadIconCoords(): Record<string, { x: number; y: number }> {
   }
 }
 
-function persistIconCoords(coords: Record<string, { x: number; y: number }>) {
+function persistIconCoordsForUser(
+  uid: string | null,
+  coords: Record<string, { x: number; y: number }>
+) {
   try {
     const list: DesktopIconCoord[] = Object.entries(coords).map(([iconId, p]) => ({
       iconId,
       x: p.x,
       y: p.y,
     }));
-    window.localStorage.setItem(ICON_COORDS_KEY, JSON.stringify(list));
+    window.localStorage.setItem(userStorageKey(uid, 'icon_coords_v1'), JSON.stringify(list));
   } catch {
     // ignore storage errors
+  }
+}
+
+function loadThemeForUser(uid: string | null): ThemeMode {
+  try {
+    const saved = window.localStorage.getItem(userStorageKey(uid, 'theme_v1'));
+    return saved === 'light' ? 'light' : 'dark';
+  } catch {
+    return 'dark';
+  }
+}
+
+function loadWallpaperForUser(uid: string | null): WallpaperId {
+  try {
+    const saved = window.localStorage.getItem(userStorageKey(uid, 'wallpaper_v1')) as WallpaperId | null;
+    return saved && saved in WALLPAPERS ? saved : 'horizon';
+  } catch {
+    return 'horizon';
   }
 }
 
@@ -164,27 +217,9 @@ function AppLoadingFallback() {
 export default function App() {
   const appearancePrefs = useAppearancePrefs();
 
-  const [theme, setTheme] = useState<ThemeMode>(() => {
-    try {
-      const saved = window.localStorage.getItem(THEME_KEY);
-      return saved === 'light' ? 'light' : 'dark';
-    } catch {
-      return 'dark';
-    }
-  });
-
-  const [wallpaper, setWallpaper] = useState<WallpaperId>(() => {
-    try {
-      const saved = window.localStorage.getItem(WALLPAPER_KEY) as WallpaperId | null;
-      return saved && saved in WALLPAPERS ? saved : 'horizon';
-    } catch {
-      return 'horizon';
-    }
-  });
-
-  const [iconCoords, setIconCoords] = useState<Record<string, { x: number; y: number }>>(() =>
-    loadIconCoords()
-  );
+  const [theme, setTheme] = useState<ThemeMode>('dark');
+  const [wallpaper, setWallpaper] = useState<WallpaperId>('horizon');
+  const [iconCoords, setIconCoords] = useState<Record<string, { x: number; y: number }>>({});
   const [selectedIconId, setSelectedIconId] = useState<string | null>(null);
   const [windows, setWindows] = useState<DesktopWindowState[]>([]);
   const [activeWindowId, setActiveWindowId] = useState<string | null>(null);
@@ -193,6 +228,20 @@ export default function App() {
   const [activeMenu, setActiveMenu] = useState<TaskbarMenuId>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<GlobalContextMenuState | null>(null);
+
+  // Per-account auth & encryption state (CryptoKey lives in React memory ONLY)
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [authPhase, setAuthPhase] = useState<AuthGatePhase>('loading');
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [encryptionProfile, setEncryptionProfile] = useState<EncryptionProfileRecord | null>(null);
+  const [cryptoKey, setCryptoKey] = useState<CryptoKey | null>(null);
+  const [desktopNotice, setDesktopNotice] = useState<string | null>(null);
+
+  const cloudHydratedRef = useRef(false);
+  const saveTimerRef = useRef<number | null>(null);
+  const currentUidRef = useRef<string | null>(null);
   const zCounterRef = useRef(20);
   const dragIconRef = useRef<{
     id: string;
@@ -202,6 +251,146 @@ export default function App() {
     origY: number;
   } | null>(null);
 
+  const applySettingsObject = useCallback(
+    (
+      uid: string,
+      s: {
+        theme: ThemeMode;
+        wallpaper: WallpaperId;
+        iconCoordsJson?: string;
+        appearanceJson?: string;
+      }
+    ) => {
+      setTheme(s.theme === 'light' ? 'light' : 'dark');
+      if (s.wallpaper in WALLPAPERS) {
+        setWallpaper(s.wallpaper);
+      }
+      if (s.iconCoordsJson) {
+        try {
+          const parsed = JSON.parse(s.iconCoordsJson) as Record<string, { x: number; y: number }>;
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            setIconCoords(parsed);
+            persistIconCoordsForUser(uid, parsed);
+          }
+        } catch {
+          // ignore malformed coords json
+        }
+      }
+      if (s.appearanceJson) {
+        try {
+          const parsed = JSON.parse(s.appearanceJson);
+          updateAppearancePrefs(sanitizeAppearance(parsed));
+        } catch {
+          // ignore malformed appearance json
+        }
+      }
+    },
+    []
+  );
+
+  const hydrateDesktopFromCloud = useCallback(
+    async (uid: string, key: CryptoKey | null) => {
+      try {
+        const res = await loadCloudDesktopSettings(uid, key);
+        if (res.status === 'ok') {
+          applySettingsObject(uid, res.settings);
+          setDesktopNotice(null);
+        } else if (res.status === 'locked') {
+          setDesktopNotice(res.error);
+        }
+      } catch {
+        // Keep per-user local cache if cloud settings fail to load transiently
+      } finally {
+        cloudHydratedRef.current = true;
+      }
+    },
+    [applySettingsObject]
+  );
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (u) => {
+      setAuthReady(true);
+      setAuthError(null);
+      setDesktopNotice(null);
+      cloudHydratedRef.current = false;
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+
+      // Reset transient encryption key and windows whenever the account changes
+      setCryptoKey(null);
+      setEncryptionProfile(null);
+      setWindows([]);
+      setDirtyMap({});
+      setActiveWindowId(null);
+      setPendingCloseIds([]);
+      setActiveMenu(null);
+      setSearchOpen(false);
+      setContextMenu(null);
+
+      if (!u) {
+        currentUidRef.current = null;
+        setFirebaseUser(null);
+        setLocalGalleryUserScope(null);
+        setTheme('dark');
+        setWallpaper('horizon');
+        setIconCoords({});
+        setAuthPhase('signed_out');
+        return;
+      }
+
+      if (!u.emailVerified) {
+        currentUidRef.current = null;
+        setFirebaseUser(null);
+        setAuthError('Sua conta Google precisa ter um e-mail verificado para acessar seus dados.');
+        setAuthPhase('signed_out');
+        void signOutAccount();
+        return;
+      }
+
+      currentUidRef.current = u.uid;
+      setFirebaseUser(u);
+      setLocalGalleryUserScope(u.uid);
+
+      // Load per-user local preferences immediately before cloud hydration
+      setTheme(loadThemeForUser(u.uid));
+      setWallpaper(loadWallpaperForUser(u.uid));
+      setIconCoords(loadIconCoordsForUser(u.uid));
+      setAuthPhase('loading');
+
+      void (async () => {
+        try {
+          const profile = await loadEncryptionProfile(u.uid);
+          if (currentUidRef.current !== u.uid) return;
+          if (!profile) {
+            setEncryptionProfile(null);
+            setAuthPhase('setup');
+            return;
+          }
+          setEncryptionProfile(profile);
+          if (profile.enabled) {
+            setAuthPhase('unlock');
+            return;
+          }
+          await hydrateDesktopFromCloud(u.uid, null);
+          if (currentUidRef.current !== u.uid) return;
+          setAuthPhase('ready');
+        } catch (err) {
+          if (currentUidRef.current !== u.uid) return;
+          setAuthError(
+            err instanceof Error
+              ? 'Não foi possível verificar suas configurações de segurança.'
+              : 'Erro ao carregar perfil da conta.'
+          );
+          setAuthPhase('signed_out');
+        }
+      })();
+    });
+    return unsub;
+  }, [hydrateDesktopFromCloud]);
+
+  // Apply appearance & theme to document and persist per-user local cache
   useEffect(() => {
     applyAppearanceToDocument(appearancePrefs);
   }, [appearancePrefs]);
@@ -209,20 +398,216 @@ export default function App() {
   useEffect(() => {
     const root = document.documentElement;
     root.classList.toggle('dark', theme === 'dark');
-    try {
-      window.localStorage.setItem(THEME_KEY, theme);
-    } catch {
-      // ignore
+    if (firebaseUser) {
+      try {
+        window.localStorage.setItem(userStorageKey(firebaseUser.uid, 'theme_v1'), theme);
+      } catch {
+        // ignore
+      }
     }
-  }, [theme]);
+  }, [theme, firebaseUser]);
 
   useEffect(() => {
-    try {
-      window.localStorage.setItem(WALLPAPER_KEY, wallpaper);
-    } catch {
-      // ignore
+    if (firebaseUser) {
+      try {
+        window.localStorage.setItem(userStorageKey(firebaseUser.uid, 'wallpaper_v1'), wallpaper);
+      } catch {
+        // ignore
+      }
     }
-  }, [wallpaper]);
+  }, [wallpaper, firebaseUser]);
+
+  // Debounced auto-save of per-user desktop customization to Firestore (encrypted if enabled)
+  useEffect(() => {
+    if (authPhase !== 'ready' || !firebaseUser || !cloudHydratedRef.current) return;
+    if (encryptionProfile?.enabled && !cryptoKey) return;
+
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+    }
+
+    const uid = firebaseUser.uid;
+    const keySnapshot = cryptoKey;
+    const payload = {
+      theme,
+      wallpaper,
+      iconCoordsJson: JSON.stringify(iconCoords),
+      appearanceJson: JSON.stringify(appearancePrefs),
+    };
+
+    saveTimerRef.current = window.setTimeout(() => {
+      saveTimerRef.current = null;
+      void saveCloudDesktopSettings(uid, payload, keySnapshot).catch(() => {
+        // Silent auto-save retry happens on next change or manual save inside Chronus DB
+      });
+    }, 1200);
+
+    return () => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+      }
+    };
+  }, [authPhase, firebaseUser, encryptionProfile, cryptoKey, theme, wallpaper, iconCoords, appearancePrefs]);
+
+  // Auth gate actions
+  const handleGoogleSignIn = useCallback(async () => {
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      await signInWithGoogle();
+    } catch (err) {
+      setAuthError(
+        err instanceof Error ? 'Não foi possível concluir o login com Google.' : 'Erro no login.'
+      );
+    } finally {
+      setAuthBusy(false);
+    }
+  }, []);
+
+  const handleSignOut = useCallback(async () => {
+    setAuthBusy(true);
+    setAuthError(null);
+    setCryptoKey(null);
+    setEncryptionProfile(null);
+    cloudHydratedRef.current = false;
+    try {
+      await signOutAccount();
+    } finally {
+      setAuthBusy(false);
+    }
+  }, []);
+
+  const handleSetupWithEncryption = useCallback(
+    async (password: string) => {
+      if (!firebaseUser) return;
+      setAuthBusy(true);
+      setAuthError(null);
+      try {
+        const setup = await createEncryptionSetup(password);
+        const savedProfile = await saveEncryptionProfile(firebaseUser.uid, {
+          enabled: true,
+          saltBase64: setup.saltBase64,
+          iterations: setup.iterations,
+          verifierIv: setup.verifierIv,
+          verifierCiphertext: setup.verifierCiphertext,
+        });
+        setEncryptionProfile(savedProfile);
+        setCryptoKey(setup.key);
+
+        await encryptExistingPlaintextRecords(firebaseUser.uid, setup.key).catch(() => 0);
+        await saveCloudDesktopSettings(
+          firebaseUser.uid,
+          {
+            theme,
+            wallpaper,
+            iconCoordsJson: JSON.stringify(iconCoords),
+            appearanceJson: JSON.stringify(appearancePrefs),
+          },
+          setup.key
+        );
+        cloudHydratedRef.current = true;
+        setAuthPhase('ready');
+      } catch (err) {
+        setAuthError(
+          err instanceof Error
+            ? err.message
+            : 'Não foi possível configurar a criptografia da conta.'
+        );
+      } finally {
+        setAuthBusy(false);
+      }
+    },
+    [firebaseUser, theme, wallpaper, iconCoords, appearancePrefs]
+  );
+
+  const handleSetupWithoutEncryption = useCallback(async () => {
+    if (!firebaseUser) return;
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      const savedProfile = await saveEncryptionProfile(firebaseUser.uid, { enabled: false });
+      setEncryptionProfile(savedProfile);
+      setCryptoKey(null);
+      await hydrateDesktopFromCloud(firebaseUser.uid, null);
+      setAuthPhase('ready');
+    } catch {
+      setAuthError('Não foi possível salvar a preferência inicial da conta.');
+    } finally {
+      setAuthBusy(false);
+    }
+  }, [firebaseUser, hydrateDesktopFromCloud]);
+
+  const handleUnlock = useCallback(
+    async (password: string): Promise<boolean> => {
+      if (
+        !firebaseUser ||
+        !encryptionProfile?.enabled ||
+        !encryptionProfile.saltBase64 ||
+        !encryptionProfile.verifierIv ||
+        !encryptionProfile.verifierCiphertext
+      ) {
+        setAuthError('Perfil de criptografia incompleto.');
+        return false;
+      }
+      setAuthBusy(true);
+      setAuthError(null);
+      try {
+        const unlockRes = await unlockWithPassword(password, {
+          saltBase64: encryptionProfile.saltBase64,
+          iterations: encryptionProfile.iterations ?? 210000,
+          verifierIv: encryptionProfile.verifierIv,
+          verifierCiphertext: encryptionProfile.verifierCiphertext,
+        });
+        if (!unlockRes.ok) {
+          setAuthError(unlockRes.error);
+          return false;
+        }
+        setCryptoKey(unlockRes.key);
+        await hydrateDesktopFromCloud(firebaseUser.uid, unlockRes.key);
+        setAuthPhase('ready');
+        return true;
+      } finally {
+        setAuthBusy(false);
+      }
+    },
+    [firebaseUser, encryptionProfile, hydrateDesktopFromCloud]
+  );
+
+  const handleEnableEncryptionLater = useCallback(
+    async (password: string): Promise<{ ok: boolean; error?: string; migrated?: number }> => {
+      if (!firebaseUser) return { ok: false, error: 'Usuário não conectado.' };
+      try {
+        const setup = await createEncryptionSetup(password);
+        const savedProfile = await saveEncryptionProfile(firebaseUser.uid, {
+          enabled: true,
+          saltBase64: setup.saltBase64,
+          iterations: setup.iterations,
+          verifierIv: setup.verifierIv,
+          verifierCiphertext: setup.verifierCiphertext,
+        });
+        const migrated = await encryptExistingPlaintextRecords(firebaseUser.uid, setup.key);
+        await saveCloudDesktopSettings(
+          firebaseUser.uid,
+          {
+            theme,
+            wallpaper,
+            iconCoordsJson: JSON.stringify(iconCoords),
+            appearanceJson: JSON.stringify(appearancePrefs),
+          },
+          setup.key
+        );
+        setEncryptionProfile(savedProfile);
+        setCryptoKey(setup.key);
+        return { ok: true, migrated };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Erro ao ativar criptografia.',
+        };
+      }
+    },
+    [firebaseUser, theme, wallpaper, iconCoords, appearancePrefs]
+  );
 
   const setWindowDirty = useCallback((winId: string, dirty: boolean) => {
     setDirtyMap((prev) => {
@@ -387,7 +772,7 @@ export default function App() {
   const resetIcons = useCallback(() => {
     setIconCoords({});
     try {
-      window.localStorage.removeItem(ICON_COORDS_KEY);
+      window.localStorage.removeItem(userStorageKey(currentUidRef.current, 'icon_coords_v1'));
     } catch {
       // ignore
     }
@@ -397,8 +782,9 @@ export default function App() {
     setTheme((prev) => next ?? (prev === 'dark' ? 'light' : 'dark'));
   }, []);
 
-  // Global keyboard shortcuts
+  // Global keyboard shortcuts (only active when unlocked on desktop)
   useEffect(() => {
+    if (authPhase !== 'ready') return;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
@@ -417,7 +803,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [openWindow]);
+  }, [authPhase, openWindow]);
 
   // Drag handlers for desktop shortcuts
   useEffect(() => {
@@ -437,7 +823,7 @@ export default function App() {
       if (!dragIconRef.current) return;
       dragIconRef.current = null;
       setIconCoords((prev) => {
-        persistIconCoords(prev);
+        persistIconCoordsForUser(currentUidRef.current, prev);
         return prev;
       });
     };
@@ -450,7 +836,7 @@ export default function App() {
   }, []);
 
   const handleDesktopContextMenu = (e: React.MouseEvent) => {
-    if (e.shiftKey) return; // Allow native browser menu with Shift+Right-Click
+    if (e.shiftKey) return;
     const target = e.target as HTMLElement;
     if (target.closest('.os-window-frame') || target.closest('.os-shortcut-tile')) return;
     e.preventDefault();
@@ -587,7 +973,13 @@ export default function App() {
       case 'gimp':
         return <GimpEditorWindow onDirtyChange={onDirty} />;
       case 'paint':
-        return <PaintEditorWindow onDirtyChange={onDirty} />;
+        return (
+          <PaintEditorWindow
+            onDirtyChange={onDirty}
+            userId={firebaseUser?.uid ?? null}
+            cryptoKey={cryptoKey}
+          />
+        );
       case 'midi':
         return <MidiEditorWindow onDirtyChange={onDirty} />;
       case 'alphaPlayerV1':
@@ -604,8 +996,43 @@ export default function App() {
         return <YouTubeLiveWindow />;
       case 'sourcegame':
         return <SourceGameWindow />;
+      case 'cloudsync':
+        return (
+          <CloudSyncWindow
+            user={firebaseUser}
+            authReady={authReady}
+            cryptoKey={cryptoKey}
+            encryptionEnabled={Boolean(encryptionProfile?.enabled)}
+            onEnableEncryption={handleEnableEncryptionLater}
+            onSignOut={handleSignOut}
+            theme={theme}
+            wallpaper={wallpaper}
+            iconCoordsJson={JSON.stringify(iconCoords)}
+            appearanceJson={JSON.stringify(appearancePrefs)}
+            onApplyCloudSettings={(s) => {
+              if (firebaseUser) applySettingsObject(firebaseUser.uid, s);
+            }}
+          />
+        );
     }
   };
+
+  if (authPhase !== 'ready') {
+    return (
+      <AuthGateScreen
+        phase={authPhase}
+        user={firebaseUser}
+        errorMessage={authError}
+        busy={authBusy}
+        onSignIn={handleGoogleSignIn}
+        onSignOut={handleSignOut}
+        onSetupWithEncryption={handleSetupWithEncryption}
+        onSetupWithoutEncryption={handleSetupWithoutEncryption}
+        onUnlock={handleUnlock}
+        onClearError={() => setAuthError(null)}
+      />
+    );
+  }
 
   const wp = WALLPAPERS[wallpaper];
   const pendingTitles = windows
@@ -633,6 +1060,19 @@ export default function App() {
         />
       )}
       <div className="os-wallpaper-scrim pointer-events-none fixed inset-0" />
+
+      {desktopNotice && (
+        <div className="fixed top-3 left-1/2 z-[900] flex max-w-lg -translate-x-1/2 items-center gap-3 rounded-xl border border-rose-400/50 bg-rose-950/90 px-4 py-2.5 text-xs font-medium text-rose-100 shadow-2xl backdrop-blur-md">
+          <span>{desktopNotice}</span>
+          <button
+            type="button"
+            onClick={() => setDesktopNotice(null)}
+            className="shrink-0 rounded-md border border-rose-300/30 px-2 py-0.5 text-[11px] hover:bg-rose-800/60"
+          >
+            Fechar
+          </button>
+        </div>
+      )}
 
       {/* Desktop Surface with Shortcuts */}
       <main
@@ -734,6 +1174,9 @@ export default function App() {
       {/* Menus, Global Search & Context Menu */}
       <DesktopMenus
         activeMenu={activeMenu}
+        userEmail={firebaseUser?.email ?? null}
+        encryptionActive={Boolean(encryptionProfile?.enabled && cryptoKey)}
+        onSignOut={() => void handleSignOut()}
         onClose={() => setActiveMenu(null)}
         onOpenApp={openWindow}
         onResetIcons={resetIcons}
@@ -775,6 +1218,7 @@ export default function App() {
         onTaskbarWindowClick={handleTaskbarWindowClick}
         onShowAllWindows={restoreAll}
         onOpenTaskManager={() => openWindow('taskmanager')}
+        onOpenCloudSync={() => openWindow('cloudsync')}
         onToggleTheme={() => toggleTheme()}
       />
     </div>

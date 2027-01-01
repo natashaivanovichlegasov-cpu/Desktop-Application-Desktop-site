@@ -5,6 +5,7 @@ import {
   Calculator,
   Clapperboard,
   Compass,
+  Database,
   FileCode,
   FileSpreadsheet,
   FileText,
@@ -70,6 +71,8 @@ export function renderShortcutIcon(icon: ShortcutIconName, className = 'h-5 w-5'
       return <Terminal className={`${className} text-emerald-400`} />;
     case 'settings':
       return <Settings className={`${className} text-slate-300`} />;
+    case 'database':
+      return <Database className={`${className} text-sky-400`} />;
   }
 }
 
@@ -121,5 +124,7 @@ export function renderWindowIcon(kind: WindowKind, className = 'h-3.5 w-3.5') {
       return <Terminal className={`${className} text-emerald-500`} />;
     case 'properties':
       return <Settings className={`${className} text-slate-400`} />;
+    case 'cloudsync':
+      return <Database className={`${className} text-sky-500`} />;
   }
 }

@@ -263,6 +263,16 @@ export const DEFAULT_DESKTOP_SHORTCUTS: DesktopShortcutDef[] = [
     defaultX: 342,
     defaultY: 534,
   },
+  {
+    id: 'app-cloudsync',
+    label: 'Chronus DB',
+    description: "Banco de dados Firebase: Don't play fool, Chronus (salvamento em nuvem)",
+    category: 'sistema',
+    icon: 'database',
+    actionKind: 'cloudsync',
+    defaultX: 448,
+    defaultY: 24,
+  },
 ];
 
 export const CATEGORY_LABELS: Record<DesktopShortcutDef['category'], string> = {

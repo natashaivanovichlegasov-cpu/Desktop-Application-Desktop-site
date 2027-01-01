@@ -69,10 +69,17 @@ import {
   loadLocalGallery,
   saveLocalGalleryAsset,
 } from '../lib/localGallery';
+import { auth, DATABASE_DISPLAY_NAME } from '../lib/firebase';
+import {
+  deleteCloudPaintAsset,
+  saveCloudPaintAsset,
+} from '../services/cloudSyncService';
 import type { LocalGalleryAsset } from '../types/desktop';
 
 interface PaintEditorWindowProps {
   onDirtyChange?: (dirty: boolean) => void;
+  userId?: string | null;
+  cryptoKey?: CryptoKey | null;
 }
 
 interface SelectionRect {
@@ -139,7 +146,11 @@ function LibraryThumbnail({ asset }: { asset: LocalGalleryAsset }) {
   );
 }
 
-export function PaintEditorWindow({ onDirtyChange }: PaintEditorWindowProps) {
+export function PaintEditorWindow({
+  onDirtyChange,
+  userId = null,
+  cryptoKey = null,
+}: PaintEditorWindowProps) {
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
 
   useEffect(() => {
@@ -153,7 +164,11 @@ export function PaintEditorWindow({ onDirtyChange }: PaintEditorWindowProps) {
   }, [onDirtyChange]);
 
   const [galleryAssets, setGalleryAssets] = useState<LocalGalleryAsset[]>(() => loadLocalGallery());
-  const authorName = 'Usuário Local';
+  const authorName = userId ? 'Conta Google' : 'Usuário Local';
+
+  useEffect(() => {
+    setGalleryAssets(loadLocalGallery());
+  }, [userId]);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -1031,7 +1046,26 @@ export function PaintEditorWindow({ onDirtyChange }: PaintEditorWindowProps) {
       setProjectTitle(asset.title);
       setHasUnsavedChanges(false);
       setShowSaveModal(false);
-      showToast('ok', `Salvo na galeria local (${formatByteSize(asset.sizeBytes)}).`);
+
+      const uid = userId ?? auth.currentUser?.uid;
+      if (uid && auth.currentUser?.emailVerified) {
+        try {
+          await saveCloudPaintAsset(uid, asset, cryptoKey);
+          showToast(
+            'ok',
+            cryptoKey
+              ? `Salvo criptografado em "${DATABASE_DISPLAY_NAME}" (${formatByteSize(asset.sizeBytes)}).`
+              : `Salvo localmente e em "${DATABASE_DISPLAY_NAME}" (${formatByteSize(asset.sizeBytes)}).`
+          );
+        } catch (cloudErr) {
+          showToast(
+            'err',
+            `Salvo localmente, mas falhou na nuvem: ${cloudErr instanceof Error ? cloudErr.message : 'erro desconhecido'}`
+          );
+        }
+      } else {
+        showToast('ok', `Salvo na galeria local (${formatByteSize(asset.sizeBytes)}).`);
+      }
     } catch (err) {
       showToast('err', err instanceof Error ? err.message : 'Erro ao salvar imagem.');
     } finally {
@@ -1066,7 +1100,15 @@ export function PaintEditorWindow({ onDirtyChange }: PaintEditorWindowProps) {
       setAttachedImageId(null);
     }
     setConfirmDeleteId(null);
-    showToast('ok', `Imagem "${asset.title}" removida da galeria local.`);
+    const uid = auth.currentUser?.uid;
+    if (uid && auth.currentUser?.emailVerified) {
+      try {
+        await deleteCloudPaintAsset(uid, asset.id);
+      } catch {
+        // Keep local deletion intact
+      }
+    }
+    showToast('ok', `Imagem "${asset.title}" removida da galeria.`);
   };
 
   const handleQuickCategoryChange = (asset: LocalGalleryAsset, nextCategory: string) => {

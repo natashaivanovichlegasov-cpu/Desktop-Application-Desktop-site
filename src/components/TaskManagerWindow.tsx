@@ -119,6 +119,7 @@ const WINDOW_KIND_LABELS: Record<WindowKind, string> = {
   appearance: 'Aparência',
   vtf: 'Editor VTF',
   bspsrc: 'BSPSRC (BSP → VMF)',
+  cloudsync: "Don't play fool, Chronus (Firebase)",
 };
 
 const WINDOW_BASE_WEIGHT_MB: Record<WindowKind, number> = {
@@ -145,6 +146,7 @@ const WINDOW_BASE_WEIGHT_MB: Record<WindowKind, number> = {
   appearance: 3.1,
   vtf: 9.5,
   bspsrc: 11.0,
+  cloudsync: 3.4,
 };
 
 function renderWindowKindIcon(kind: WindowKind) {
@@ -195,6 +197,8 @@ function renderWindowKindIcon(kind: WindowKind) {
       return <Activity className="h-3.5 w-3.5 text-sky-500" />;
     case 'console':
       return <Terminal className="h-3.5 w-3.5 text-emerald-500" />;
+    case 'cloudsync':
+      return <Database className="h-3.5 w-3.5 text-sky-500" />;
   }
 }
 

@@ -24,7 +24,8 @@ export type WindowKind =
   | 'alphaPlayerV1'
   | 'taskmanager'
   | 'console'
-  | 'properties';
+  | 'properties'
+  | 'cloudsync';
 
 export interface DesktopWindowState {
   id: string;
@@ -70,7 +71,8 @@ export type ShortcutIconName =
   | 'gamepad'
   | 'activity'
   | 'terminal'
-  | 'settings';
+  | 'settings'
+  | 'database';
 
 export interface DesktopShortcutDef {
   id: string;

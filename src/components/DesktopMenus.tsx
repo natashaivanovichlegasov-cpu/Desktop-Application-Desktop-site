@@ -1,10 +1,13 @@
 import {
   Activity,
+  Database,
   FolderOpen,
   Info,
   Layers,
+  LogOut,
   Palette,
   RotateCcw,
+  ShieldCheck,
   Terminal,
 } from 'lucide-react';
 import { ASSETS, CATEGORY_LABELS, DEFAULT_DESKTOP_SHORTCUTS } from '../lib/assets';
@@ -14,6 +17,9 @@ import type { TaskbarMenuId } from './Taskbar';
 
 interface DesktopMenusProps {
   activeMenu: TaskbarMenuId;
+  userEmail?: string | null;
+  encryptionActive?: boolean;
+  onSignOut?: () => void;
   onClose: () => void;
   onOpenApp: (kind: WindowKind, opts?: { initialPath?: string; shortcutId?: string }) => void;
   onResetIcons: () => void;
@@ -30,6 +36,9 @@ const CATEGORIES: DesktopShortcutDef['category'][] = [
 
 export function DesktopMenus({
   activeMenu,
+  userEmail,
+  encryptionActive,
+  onSignOut,
   onClose,
   onOpenApp,
   onResetIcons,
@@ -103,6 +112,35 @@ export function DesktopMenus({
               );
             })}
           </div>
+
+          {userEmail && (
+            <div className="flex shrink-0 items-center justify-between gap-2 border-t border-slate-200 bg-slate-50/90 px-3.5 py-2.5 dark:border-slate-800 dark:bg-slate-950/70">
+              <div className="min-w-0">
+                <p className="truncate text-[11px] font-medium text-slate-700 dark:text-slate-200">
+                  {userEmail}
+                </p>
+                {encryptionActive && (
+                  <p className="inline-flex items-center gap-1 text-[10px] text-emerald-600 dark:text-emerald-400">
+                    <ShieldCheck className="h-3 w-3" />
+                    <span>Criptografia ativa</span>
+                  </p>
+                )}
+              </div>
+              {onSignOut && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onSignOut();
+                  }}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-300 px-2.5 py-1 text-[11px] font-medium transition-colors hover:bg-slate-200/70 dark:border-slate-700 dark:hover:bg-slate-800"
+                >
+                  <LogOut className="h-3 w-3" />
+                  <span>Sair</span>
+                </button>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -143,6 +181,14 @@ export function DesktopMenus({
             >
               <Terminal className="h-4 w-4 text-emerald-500" />
               <span>Console do Sistema</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => launch('cloudsync')}
+              className={itemClass}
+            >
+              <Database className="h-4 w-4 text-sky-500" />
+              <span>Banco Firebase (Chronus)</span>
             </button>
             <button
               type="button"

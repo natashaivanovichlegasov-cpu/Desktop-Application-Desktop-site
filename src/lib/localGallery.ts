@@ -1,6 +1,20 @@
 import type { LocalGalleryAsset } from '../types/desktop';
 
-const STORAGE_KEY = 'wazzima_desktop_paint_gallery_v1';
+const DEFAULT_STORAGE_KEY = 'wazzima_desktop_paint_gallery_v1';
+let activeStorageKey = DEFAULT_STORAGE_KEY;
+
+export function setLocalGalleryUserScope(uid: string | null) {
+  if (!uid) {
+    activeStorageKey = DEFAULT_STORAGE_KEY;
+    return;
+  }
+  const safeUid = uid.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+  activeStorageKey = `wazzima_u_${safeUid}_paint_gallery_v1`;
+}
+
+export function getLocalGalleryStorageKey(): string {
+  return activeStorageKey;
+}
 
 export const IMAGE_CATEGORIES = [
   { id: 'geral', label: 'Geral' },
@@ -12,7 +26,7 @@ export const IMAGE_CATEGORIES = [
 
 export function loadLocalGallery(): LocalGalleryAsset[] {
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const raw = window.localStorage.getItem(activeStorageKey);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -36,12 +50,12 @@ export function saveLocalGalleryAsset(asset: LocalGalleryAsset): LocalGalleryAss
       ? existing.map((item, i) => (i === idx ? asset : item))
       : [asset, ...existing];
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+    window.localStorage.setItem(activeStorageKey, JSON.stringify(next));
   } catch {
     // quota fallback: trim oldest if needed
     const trimmed = next.slice(0, Math.max(1, next.length - 1));
     try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(trimmed));
+      window.localStorage.setItem(activeStorageKey, JSON.stringify(trimmed));
     } catch {
       // ignore if storage full
     }
@@ -53,7 +67,7 @@ export function saveLocalGalleryAsset(asset: LocalGalleryAsset): LocalGalleryAss
 export function deleteLocalGalleryAsset(id: string): LocalGalleryAsset[] {
   const next = loadLocalGallery().filter((item) => item.id !== id);
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+    window.localStorage.setItem(activeStorageKey, JSON.stringify(next));
   } catch {
     // ignore
   }
