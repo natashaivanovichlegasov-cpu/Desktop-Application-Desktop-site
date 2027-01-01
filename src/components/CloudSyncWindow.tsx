@@ -15,6 +15,7 @@ import {
   ShieldOff,
   Trash2,
 } from 'lucide-react';
+import { ENCRYPTION_MIN_PASSWORD_LENGTH } from '../lib/cryptoBox';
 import {
   DATABASE_DISPLAY_NAME,
   DATABASE_ID,
@@ -222,8 +223,11 @@ export function CloudSyncWindow({
   const handleEnableEncryptionSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!onEnableEncryption) return;
-    if (newEncPassword.length < 6) {
-      notify('err', 'A senha de criptografia deve ter pelo menos 6 caracteres.');
+    if (newEncPassword.length < ENCRYPTION_MIN_PASSWORD_LENGTH) {
+      notify(
+        'err',
+        `A senha de criptografia deve ter pelo menos ${ENCRYPTION_MIN_PASSWORD_LENGTH} caracteres.`
+      );
       return;
     }
     if (newEncPassword !== confirmEncPassword) {
@@ -574,17 +578,17 @@ export function CloudSyncWindow({
                         <input
                           type="password"
                           required
-                          minLength={6}
+                          minLength={ENCRYPTION_MIN_PASSWORD_LENGTH}
                           value={newEncPassword}
                           onChange={(e) => setNewEncPassword(e.target.value)}
-                          placeholder="Nova senha (mín. 6 caracteres)"
+                          placeholder={`Nova senha (mín. ${ENCRYPTION_MIN_PASSWORD_LENGTH} caracteres)`}
                           autoComplete="new-password"
                           className="rounded-lg border border-slate-300 bg-slate-50 px-3 py-1.5 dark:border-slate-700 dark:bg-slate-950"
                         />
                         <input
                           type="password"
                           required
-                          minLength={6}
+                          minLength={ENCRYPTION_MIN_PASSWORD_LENGTH}
                           value={confirmEncPassword}
                           onChange={(e) => setConfirmEncPassword(e.target.value)}
                           placeholder="Confirmar nova senha"

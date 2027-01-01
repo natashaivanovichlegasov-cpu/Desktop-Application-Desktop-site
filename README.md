@@ -1,0 +1,129 @@
+# Wazzima Desktop
+
+Ambiente de área de trabalho em **TypeScript / React** inspirado no repositório [WikiDesktop](https://github.com/natashaivanovichlegasov-cpu/WikiDesktop), contendo exclusivamente seus **aplicativos e recursos desktop** (sem funções wiki).
+
+Conta com autenticação **Google Sign-In**, personalização individual persistida por usuário no **Firebase Firestore** (banco **`Don't play fool, Chronus`**) e **criptografia opcional no navegador (AES-256-GCM)**.
+
+---
+
+## Principais Funcionalidades
+
+### Shell do Sistema Desktop
+- **Gerenciador de Janelas**: arrastar, redimensionar, minimizar, maximizar, restaurar, organizar em cascata, foco por camada (`z-index`) e aviso de alterações não salvas ao fechar.
+- **Área de Trabalho Personalizável**: ícones arrastáveis com salvamento de coordenadas, menu de contexto próprio (Shift + botão direito mantém o menu do navegador), papéis de parede e tema claro/escuro.
+- **Barra de Tarefas e Menu Iniciar**: acesso rápido por categoria, lista de janelas abertas, ferramentas do sistema, exibição de conta conectada e botão para sair.
+- **Busca Global (`Ctrl+K`)**: abertura instantânea de aplicativos e ações rápidas.
+- **Atalhos Globais**:
+  - `Ctrl+K` / `Cmd+K` — Busca global
+  - `Ctrl+Shift+Esc` — Gerenciador de Tarefas
+  - `` Ctrl+` `` / `` Cmd+` `` — Console do Sistema
+  - `Esc` — Fecha menus e popups abertos
+- **Favicon personalizado**: ícone próprio configurado para navegador e atalhos móveis.
+
+---
+
+### Login Google & Banco Firebase (`Don't play fool, Chronus`)
+- **Conta individual por usuário**: cada conta Google possui seu próprio desktop isolado (tema, papel de parede, posição dos ícones, aparência, galeria local do Paint, notas, desenhos na nuvem e backups).
+- **Persistência automática**: alterações de personalização da área de trabalho são sincronizadas automaticamente com o Firestore (`dont-play-fool-chronus`, exibido como **`Don't play fool, Chronus`**).
+- **Regras de segurança estritas (`firestore.rules`)**: acesso restrito exclusivamente ao proprietário autenticado com e-mail verificado, validação de campos, limites de tamanho e proteção contra sobrescrita de `ownerId` e `createdAt`.
+- **Sincronização manual e gerenciamento (`Chronus DB`)**:
+  - Salvar e restaurar preferências do desktop.
+  - Criar, listar e excluir **Notas** na nuvem.
+  - Criar, restaurar e excluir **Backups** do workspace do usuário.
+  - Visualizar e gerenciar **Desenhos do Paint** sincronizados na nuvem.
+
+---
+
+### Criptografia Opcional no Navegador (LGPD & Privacidade Zero-Knowledge)
+- **Escolha no primeiro acesso**: ao entrar pela primeira vez com a conta Google, o usuário escolhe entre:
+  - **Ativar criptografia com senha** (mínimo de **12 caracteres**), cifrando todas as preferências, notas, desenhos e backups antes de enviá-los ao Firestore.
+  - **Usar sem criptografia adicional**, com opção de ativar depois dentro do aplicativo **Chronus DB** (recriptografando os registros existentes).
+- **Especificações técnicas**:
+  - Cifragem autenticada **AES-256-GCM** com vetor de inicialização (IV) aleatório de 12 bytes por gravação.
+  - Derivação de chave via **PBKDF2-HMAC-SHA256** (210.000 iterações) com salt aleatório de 16 bytes por usuário.
+  - Chaves `CryptoKey` não exportáveis, mantidas **apenas em memória** durante a sessão e descartadas ao sair da conta.
+- **Verificação de senha no login**:
+  - Ao entrar novamente, o usuário deve digitar a senha de criptografia.
+  - Se a senha estiver incorreta, o desbloqueio é recusado, arquivos protegidos não abrem e o sistema exibe um aviso claro de senha incorreta.
+- **Alerta de senha irrecuperável e LGPD**:
+  - Durante a criação da senha, o usuário é alertado de que **é impossível resgatar a senha original** em caso de perda ou esquecimento.
+  - Nem mesmo o burocrata, administradores ou programadores têm acesso à senha ou ao conteúdo cifrado; conforme a **LGPD**, os dados são restritos exclusivamente ao usuário.
+
+---
+
+## Aplicativos Integrados (24)
+
+### Sistema
+- **Arquivos (`Navegador de Arquivos`)**: explorador unificado de aplicativos, categorias e recursos do desktop.
+- **Aparência (`Personalização & Aparência`)**: temas claro/escuro, papéis de parede, dimensões, transparência e opções de acessibilidade.
+- **Ger. Tarefas (`Gerenciador de Tarefas`)**: acompanhamento de janelas abertas, uso de memória JS, nós DOM e FPS em tempo real.
+- **Console (`Console do Sistema`)**: terminal de comandos para abrir apps, alternar tema/papel de parede e inspecionar o estado do desktop.
+- **Propriedades**: informações do sistema e dos atalhos da área de trabalho.
+- **Chronus DB (`Banco Firebase`)**: gestão de sincronização, notas, backups, desenhos na nuvem e criptografia da conta.
+
+### Escritório
+- **Writer**: editor de documentos de texto com páginas, tabelas e exportação.
+- **Calc**: planilhas com múltiplas abas, fórmulas e exportação CSV/XLS.
+- **Impress**: editor de apresentações com slides, temas e transições.
+- **Draw**: editor vetorial para diagramas, fluxogramas e ilustrações.
+- **Math**: compositor de fórmulas e expressões matemáticas.
+
+### Criação & Mídia
+- **GIMP**: editor de imagem raster com camadas, filtros, pincéis e modos de mesclagem.
+- **Paint**: editor de imagens em formato JSON com galeria isolada por usuário, sincronização criptografada na nuvem e exportação PNG, JPG e GIF.
+- **Estúdio MIDI**: piano roll multipista, sintetizador Web Audio e exportação MIDI/WAV/MP3.
+- **Alpha Player V1**: editor de vídeo multipista com timeline, LUTs, cenas e exportação MP4/WebM.
+- **livrewww Studio**: estúdio de captura, cenas, áudio e gravação local em WebM.
+- **Arena 3D**: cena interativa 3D renderizada com Three.js e áudio procedural.
+
+### Engenharia & CAD
+- **CAD Studio**: editor CAD 2D compatível com DXF e DWG (via LibreDWG WebAssembly).
+- **CAD WAZ 3D**: modelagem paramétrica mecânica 3D com peças, materiais e exportação STL/GLB.
+- **Editor VTF**: editor de texturas Valve Texture Format com compressão DXT e normal maps.
+- **BSPSRC**: descompilador Source Engine BSP para Hammer VMF com visualização 2D.
+
+### Utilitários
+- **Bloco de Notas**: editor multi-abas com suporte a Markdown, busca regex e salvamento automático.
+- **Calculadora**: modos padrão, científico, programador 64-bit, datas e conversores.
+- **Dicionário**: consulta da Língua Portuguesa com integração online via proxy no servidor.
+
+---
+
+## Servidor Express & Rotas de API
+
+O servidor (`server.ts`) serve o aplicativo React/Vite na porta `3000` e disponibiliza:
+- `GET /api/health` — verificação de disponibilidade do serviço.
+- `GET /api/music` — listagem das faixas `.mp3` disponíveis em `public/music`.
+- `GET /music/*.mp3` — reprodução estática segura de faixas de áudio.
+- `GET /api/dictionary?word=...` — consulta com cache ao Dicionário Aberto para o aplicativo Dicionário.
+
+---
+
+## Estrutura Principal do Projeto
+
+```text
+├── public/                 # Recursos estáticos (favicon, músicas, WebAssembly)
+├── src/
+│   ├── assets/images/      # Papéis de parede e emblema do sistema
+│   ├── components/         # Aplicativos desktop, shell, login e janelas
+│   ├── lib/                # Firebase, criptografia (cryptoBox), galeria local, aparência e motores
+│   ├── services/           # Sincronização Firestore com envelope criptografado
+│   ├── types/              # Tipagens TypeScript do desktop
+│   ├── App.tsx             # Shell principal, autenticação Google e gerenciamento de janelas
+│   └── index.css           # Estilos globais Tailwind CSS v4 e variáveis de aparência
+├── firebase-blueprint.json # Esquema das coleções Firestore
+├── firestore.rules         # Regras de segurança publicadas no Firebase
+├── security_spec.md        # Especificação de segurança e invariantes do banco
+└── server.ts               # Servidor Express + Vite (dev) / arquivos estáticos (prod)
+```
+
+---
+
+## Scripts Disponíveis
+
+```bash
+npm run dev     # Inicia o servidor Express + Vite em desenvolvimento (porta 3000)
+npm run build   # Gera o build de produção em dist/
+npm run start   # Executa o servidor de produção
+npm run lint    # Validação de tipos TypeScript (tsc --noEmit)
+```

@@ -5,6 +5,7 @@
  */
 
 export const ENCRYPTION_ITERATIONS = 210000;
+export const ENCRYPTION_MIN_PASSWORD_LENGTH = 12;
 export const VERIFIER_PLAINTEXT = 'WAZZIMA_CHRONUS_OK_V1';
 
 export const WRONG_PASSWORD_MESSAGE =
@@ -122,8 +123,10 @@ async function decryptString(
 export async function createEncryptionSetup(
   password: string
 ): Promise<EncryptionSetupResult> {
-  if (password.length < 6) {
-    throw new Error('A senha de criptografia deve ter pelo menos 6 caracteres.');
+  if (password.length < ENCRYPTION_MIN_PASSWORD_LENGTH) {
+    throw new Error(
+      `A senha de criptografia deve ter pelo menos ${ENCRYPTION_MIN_PASSWORD_LENGTH} caracteres.`
+    );
   }
   const saltBytes = globalThis.crypto.getRandomValues(new Uint8Array(16));
   const key = await deriveKeyFromPassword(password, saltBytes, ENCRYPTION_ITERATIONS);

@@ -12,6 +12,7 @@ import {
   ShieldOff,
 } from 'lucide-react';
 import { ASSETS } from '../lib/assets';
+import { ENCRYPTION_MIN_PASSWORD_LENGTH } from '../lib/cryptoBox';
 import { DATABASE_DISPLAY_NAME } from '../lib/firebase';
 
 export type AuthGatePhase = 'loading' | 'signed_out' | 'setup' | 'unlock' | 'ready';
@@ -54,8 +55,10 @@ export function AuthGateScreen({
     setLocalError(null);
     onClearError();
 
-    if (password.length < 6) {
-      setLocalError('A senha de criptografia deve ter pelo menos 6 caracteres.');
+    if (password.length < ENCRYPTION_MIN_PASSWORD_LENGTH) {
+      setLocalError(
+        `A senha de criptografia deve ter pelo menos ${ENCRYPTION_MIN_PASSWORD_LENGTH} caracteres.`
+      );
       return;
     }
     if (password !== confirmPassword) {
@@ -263,11 +266,11 @@ export function AuthGateScreen({
                         id="setup-enc-password"
                         type={showPassword ? 'text' : 'password'}
                         required
-                        minLength={6}
+                        minLength={ENCRYPTION_MIN_PASSWORD_LENGTH}
                         autoFocus
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
-                        placeholder="Mínimo de 6 caracteres"
+                        placeholder={`Mínimo de ${ENCRYPTION_MIN_PASSWORD_LENGTH} caracteres`}
                         autoComplete="new-password"
                         className="w-full rounded-xl border border-white/15 bg-slate-900/90 px-3.5 py-2.5 pr-10 text-sm text-white placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
                       />
@@ -293,7 +296,7 @@ export function AuthGateScreen({
                       id="setup-enc-confirm"
                       type={showPassword ? 'text' : 'password'}
                       required
-                      minLength={6}
+                      minLength={ENCRYPTION_MIN_PASSWORD_LENGTH}
                       value={confirmPassword}
                       onChange={(e) => setConfirmPassword(e.target.value)}
                       placeholder="Repita a senha"
