@@ -962,3 +962,556 @@ export function buildCompileBundleZip(doc: HammerMapDocument, opts: CompileOptio
     { name: `compile_${safeName}.sh`, data: enc.encode(scripts.sh) },
   ]);
 }
+
+// ============================================================
+// Advanced Hammer Geometry, UV, VisGroup & Analysis Helpers
+// ============================================================
+
+export type BrushShape = 'box' | 'ramp' | 'cylinder8' | 'cylinder12' | 'cylinder16';
+
+export interface VisGroupFlags {
+  world: boolean;
+  brushEntities: boolean;
+  props: boolean;
+  lights: boolean;
+  spawns: boolean;
+  nodraw: boolean;
+  clip: boolean;
+  trigger: boolean;
+  skybox: boolean;
+}
+
+export const DEFAULT_VISGROUPS: VisGroupFlags = {
+  world: true,
+  brushEntities: true,
+  props: true,
+  lights: true,
+  spawns: true,
+  nodraw: true,
+  clip: true,
+  trigger: true,
+  skybox: true,
+};
+
+export interface HammerMapStats {
+  worldSolids: number;
+  brushEntities: number;
+  pointEntities: number;
+  totalFaces: number;
+  uniqueMaterials: number;
+  lightCount: number;
+  propCount: number;
+  boundsMin: Vec3;
+  boundsMax: Vec3;
+  boundsSize: Vec3;
+  estimatedLightmapMB: number;
+}
+
+export function isMaterialVisible(material: string, vis: VisGroupFlags): boolean {
+  const m = material.toLowerCase();
+  if (!vis.nodraw && m.includes('toolsnodraw')) return false;
+  if (!vis.clip && (m.includes('toolsclip') || m.includes('toolsplayerclip'))) return false;
+  if (!vis.trigger && m.includes('toolstrigger')) return false;
+  if (!vis.skybox && m.includes('toolsskybox')) return false;
+  return true;
+}
+
+export function isEntityVisible(entity: VmfEntity, vis: VisGroupFlags): boolean {
+  if (entity.solids && entity.solids.length > 0) {
+    return vis.brushEntities;
+  }
+  const cls = entity.classname.toLowerCase();
+  if (cls.startsWith('prop_')) return vis.props;
+  if (cls.startsWith('light')) return vis.lights;
+  if (cls.startsWith('info_player_')) return vis.spawns;
+  return true;
+}
+
+export function cloneSolidWithNewIds(solid: VmfSolid, startId: number): { solid: VmfSolid; nextId: number } {
+  let next = startId;
+  const newId = next++;
+  const sides: VmfSide[] = solid.sides.map((s) => ({
+    ...s,
+    id: next++,
+    plane: [
+      [...s.plane[0]] as Vec3,
+      [...s.plane[1]] as Vec3,
+      [...s.plane[2]] as Vec3,
+    ],
+    uaxis: { ...s.uaxis },
+    vaxis: { ...s.vaxis },
+  }));
+  return { solid: { ...solid, id: newId, sides }, nextId: next };
+}
+
+export function cloneEntityWithNewIds(entity: VmfEntity, startId: number): { entity: VmfEntity; nextId: number } {
+  let next = startId;
+  const id = next++;
+  const clonedSolids = entity.solids?.map((s) => {
+    const res = cloneSolidWithNewIds(s, next);
+    next = res.nextId;
+    return res.solid;
+  });
+  return {
+    entity: {
+      id,
+      classname: entity.classname,
+      properties: { ...entity.properties },
+      solids: clonedSolids,
+    },
+    nextId: next,
+  };
+}
+
+/** Creates an N-sided vertical prism (cylinder approximation) compatible with convex BSP rules. */
+export function createCylinderSolid(
+  id: number,
+  min: Vec3,
+  max: Vec3,
+  segments = 8,
+  material = 'dev/dev_concrete',
+  startSideId = 1
+): VmfSolid {
+  const n = Math.max(5, Math.min(24, Math.round(segments)));
+  const [x1, y1, z1] = [Math.min(min[0], max[0]), Math.min(min[1], max[1]), Math.min(min[2], max[2])];
+  const [x2, y2, z2] = [Math.max(min[0], max[0]), Math.max(min[1], max[1]), Math.max(min[2], max[2])];
+  const cx = (x1 + x2) / 2;
+  const cy = (y1 + y2) / 2;
+  const rx = Math.max(4, (x2 - x1) / 2);
+  const ry = Math.max(4, (y2 - y1) / 2);
+
+  const makeSide = (sideId: number, plane: [Vec3, Vec3, Vec3], u: VmfAxis, v: VmfAxis): VmfSide => ({
+    id: sideId,
+    plane,
+    material,
+    uaxis: u,
+    vaxis: v,
+    rotation: 0,
+    lightmapscale: 16,
+    smoothingGroups: 0,
+  });
+
+  const sides: VmfSide[] = [];
+  let sid = startSideId;
+
+  // Top (+Z)
+  sides.push(
+    makeSide(
+      sid++,
+      [[x1, y2, z2], [x2, y2, z2], [x2, y1, z2]],
+      { x: 1, y: 0, z: 0, offset: 0, scale: 0.25 },
+      { x: 0, y: -1, z: 0, offset: 0, scale: 0.25 }
+    )
+  );
+  // Bottom (-Z)
+  sides.push(
+    makeSide(
+      sid++,
+      [[x1, y1, z1], [x2, y1, z1], [x2, y2, z1]],
+      { x: 1, y: 0, z: 0, offset: 0, scale: 0.25 },
+      { x: 0, y: -1, z: 0, offset: 0, scale: 0.25 }
+    )
+  );
+
+  // Side walls (clockwise when viewed from outside for outward normals)
+  for (let i = 0; i < n; i++) {
+    const a1 = (i / n) * Math.PI * 2;
+    const a2 = ((i + 1) / n) * Math.PI * 2;
+    const p1x = cx + Math.cos(a1) * rx;
+    const p1y = cy + Math.sin(a1) * ry;
+    const p2x = cx + Math.cos(a2) * rx;
+    const p2y = cy + Math.sin(a2) * ry;
+
+    const tx = p2x - p1x;
+    const ty = p2y - p1y;
+    const tLen = Math.hypot(tx, ty) || 1;
+    const ux = tx / tLen;
+    const uy = ty / tLen;
+
+    sides.push(
+      makeSide(
+        sid++,
+        [[p1x, p1y, z2], [p2x, p2y, z2], [p2x, p2y, z1]],
+        { x: ux, y: uy, z: 0, offset: 0, scale: 0.25 },
+        { x: 0, y: 0, z: -1, offset: 0, scale: 0.25 }
+      )
+    );
+  }
+
+  return { id, sides };
+}
+
+export function createBrushByShape(
+  shape: BrushShape,
+  id: number,
+  min: Vec3,
+  max: Vec3,
+  material: string,
+  startSideId: number
+): { solid: VmfSolid; nextId: number } {
+  if (shape === 'ramp') {
+    const solid = createRampSolid(id, min, max, material, startSideId);
+    return { solid, nextId: startSideId + solid.sides.length + 1 };
+  }
+  if (shape === 'cylinder8' || shape === 'cylinder12' || shape === 'cylinder16') {
+    const seg = shape === 'cylinder8' ? 8 : shape === 'cylinder12' ? 12 : 16;
+    const solid = createCylinderSolid(id, min, max, seg, material, startSideId);
+    return { solid, nextId: startSideId + solid.sides.length + 1 };
+  }
+  const solid = createBoxSolid(id, min, max, material, startSideId);
+  return { solid, nextId: startSideId + solid.sides.length + 1 };
+}
+
+/** Resizes a solid proportionally by mapping its current AABB to newMin..newMax. */
+export function setSolidBounds(solid: VmfSolid, newMin: Vec3, newMax: Vec3): VmfSolid {
+  const cur = getSolidBounds(solid);
+  const targetMin: Vec3 = [
+    Math.min(newMin[0], newMax[0]),
+    Math.min(newMin[1], newMax[1]),
+    Math.min(newMin[2], newMax[2]),
+  ];
+  const targetMax: Vec3 = [
+    Math.max(newMin[0], newMax[0]),
+    Math.max(newMin[1], newMax[1]),
+    Math.max(newMin[2], newMax[2]),
+  ];
+
+  const mapCoord = (val: number, axis: 0 | 1 | 2): number => {
+    const span = cur.size[axis];
+    if (Math.abs(span) < 1e-4) return targetMin[axis];
+    const t = (val - cur.min[axis]) / span;
+    return targetMin[axis] + t * (targetMax[axis] - targetMin[axis]);
+  };
+
+  return {
+    ...solid,
+    sides: solid.sides.map((s) => ({
+      ...s,
+      plane: s.plane.map((pt) => [
+        mapCoord(pt[0], 0),
+        mapCoord(pt[1], 1),
+        mapCoord(pt[2], 2),
+      ]) as [Vec3, Vec3, Vec3],
+    })),
+  };
+}
+
+/** Snaps all plane coordinates of a solid to the active grid step. */
+export function snapSolidToGrid(solid: VmfSolid, gridSize: number): VmfSolid {
+  const g = Math.max(1, gridSize);
+  const s = (n: number) => Math.round(n / g) * g;
+  return {
+    ...solid,
+    sides: solid.sides.map((side) => ({
+      ...side,
+      plane: side.plane.map((pt) => [s(pt[0]), s(pt[1]), s(pt[2])]) as [Vec3, Vec3, Vec3],
+    })),
+  };
+}
+
+/** Hammer "Make Hollow": replaces a box solid with 6 walls enclosing its interior. */
+export function makeSolidHollow(
+  solid: VmfSolid,
+  wallThickness: number,
+  startId: number
+): { solids: VmfSolid[]; nextId: number } {
+  const b = getSolidBounds(solid);
+  const t = Math.max(1, Math.min(wallThickness, Math.min(b.size[0], b.size[1], b.size[2]) / 2 - 1));
+  if (b.size[0] <= t * 2 || b.size[1] <= t * 2 || b.size[2] <= t * 2) {
+    return { solids: [solid], nextId: startId };
+  }
+  const mat = solid.sides[0]?.material || 'dev/dev_measuregeneric01b';
+  const [x1, y1, z1] = b.min;
+  const [x2, y2, z2] = b.max;
+  let next = startId;
+
+  const box = (mn: Vec3, mx: Vec3) => {
+    const s = createBoxSolid(next, mn, mx, mat, next + 1);
+    next += 8;
+    return s;
+  };
+
+  return {
+    solids: [
+      box([x1, y1, z1], [x2, y2, z1 + t]), // Floor
+      box([x1, y1, z2 - t], [x2, y2, z2]), // Ceiling
+      box([x1, y1, z1 + t], [x1 + t, y2, z2 - t]), // West
+      box([x2 - t, y1, z1 + t], [x2, y2, z2 - t]), // East
+      box([x1 + t, y1, z1 + t], [x2 - t, y1 + t, z2 - t]), // South
+      box([x1 + t, y2 - t, z1 + t], [x2 - t, y2, z2 - t]), // North
+    ],
+    nextId: next,
+  };
+}
+
+/** Updates UV shift/scale/rotation on a side or all sides of a solid. */
+export function updateSideTextureTransform(
+  side: VmfSide,
+  patch: {
+    uOffset?: number;
+    vOffset?: number;
+    uScale?: number;
+    vScale?: number;
+    rotation?: number;
+    lightmapscale?: number;
+  }
+): VmfSide {
+  let uaxis = { ...side.uaxis };
+  let vaxis = { ...side.vaxis };
+
+  if (patch.uOffset !== undefined && Number.isFinite(patch.uOffset)) uaxis.offset = patch.uOffset;
+  if (patch.vOffset !== undefined && Number.isFinite(patch.vOffset)) vaxis.offset = patch.vOffset;
+  if (patch.uScale !== undefined && Number.isFinite(patch.uScale) && Math.abs(patch.uScale) > 1e-4) {
+    uaxis.scale = patch.uScale;
+  }
+  if (patch.vScale !== undefined && Number.isFinite(patch.vScale) && Math.abs(patch.vScale) > 1e-4) {
+    vaxis.scale = patch.vScale;
+  }
+
+  let rotation = side.rotation;
+  if (patch.rotation !== undefined && Number.isFinite(patch.rotation)) {
+    const deltaDeg = patch.rotation - side.rotation;
+    rotation = ((patch.rotation % 360) + 360) % 360;
+    if (Math.abs(deltaDeg) > 1e-4) {
+      // Rotate u/v tangent vectors around face normal
+      const plane = planeFromPoints(side.plane[0], side.plane[1], side.plane[2]);
+      const n = plane.normal;
+      const rad = (deltaDeg * Math.PI) / 180;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      const rotVec = (vec: Vec3): Vec3 => {
+        const kDotV = dot(n, vec);
+        const kCrossV = cross(n, vec);
+        return [
+          vec[0] * cos + kCrossV[0] * sin + n[0] * kDotV * (1 - cos),
+          vec[1] * cos + kCrossV[1] * sin + n[1] * kDotV * (1 - cos),
+          vec[2] * cos + kCrossV[2] * sin + n[2] * kDotV * (1 - cos),
+        ];
+      };
+      const nu = rotVec([uaxis.x, uaxis.y, uaxis.z]);
+      const nv = rotVec([vaxis.x, vaxis.y, vaxis.z]);
+      uaxis = { ...uaxis, x: Number(nu[0].toFixed(4)), y: Number(nu[1].toFixed(4)), z: Number(nu[2].toFixed(4)) };
+      vaxis = { ...vaxis, x: Number(nv[0].toFixed(4)), y: Number(nv[1].toFixed(4)), z: Number(nv[2].toFixed(4)) };
+    }
+  }
+
+  return {
+    ...side,
+    uaxis,
+    vaxis,
+    rotation,
+    lightmapscale:
+      patch.lightmapscale !== undefined && Number.isFinite(patch.lightmapscale)
+        ? Math.max(1, Math.min(256, Math.round(patch.lightmapscale)))
+        : side.lightmapscale,
+  };
+}
+
+/** Hammer "Fit" button: scales and shifts texture UVs so 1 tile covers the entire face. */
+export function fitTextureToSolidFace(solid: VmfSolid, sideId: number, texWidth = 256, texHeight = 256): VmfSolid {
+  const faces = buildSolidFaces(solid, 1);
+  const face = faces.find((f) => f.sideId === sideId);
+  if (!face || face.vertices.length < 3) return solid;
+
+  return {
+    ...solid,
+    sides: solid.sides.map((side) => {
+      if (side.id !== sideId) return side;
+      let minU = Infinity;
+      let maxU = -Infinity;
+      let minV = Infinity;
+      let maxV = -Infinity;
+      for (const v of face.vertices) {
+        const uProj = v[0] * side.uaxis.x + v[1] * side.uaxis.y + v[2] * side.uaxis.z;
+        const vProj = v[0] * side.vaxis.x + v[1] * side.vaxis.y + v[2] * side.vaxis.z;
+        if (uProj < minU) minU = uProj;
+        if (uProj > maxU) maxU = uProj;
+        if (vProj < minV) minV = vProj;
+        if (vProj > maxV) maxV = vProj;
+      }
+      const spanU = Math.max(1, maxU - minU);
+      const spanV = Math.max(1, maxV - minV);
+      const uScale = Number((spanU / Math.max(16, texWidth)).toFixed(4));
+      const vScale = Number((spanV / Math.max(16, texHeight)).toFixed(4));
+      const uOffset = Number((-minU / uScale).toFixed(2));
+      const vOffset = Number((-minV / vScale).toFixed(2));
+      return {
+        ...side,
+        uaxis: { ...side.uaxis, scale: uScale, offset: uOffset },
+        vaxis: { ...side.vaxis, scale: vScale, offset: vOffset },
+      };
+    }),
+  };
+}
+
+/** Batch find-and-replace material name across all world & entity brushes. */
+export function replaceMaterialInMap(
+  doc: HammerMapDocument,
+  fromMat: string,
+  toMat: string
+): { doc: HammerMapDocument; replacedFaces: number } {
+  const fromNorm = fromMat.trim().toLowerCase().replace(/\\/g, '/');
+  const toNorm = toMat.trim().toLowerCase().replace(/\\/g, '/');
+  if (!fromNorm || !toNorm) return { doc, replacedFaces: 0 };
+
+  let replacedFaces = 0;
+  const mapSolid = (s: VmfSolid): VmfSolid => ({
+    ...s,
+    sides: s.sides.map((side) => {
+      if (side.material.toLowerCase().replace(/\\/g, '/') === fromNorm) {
+        replacedFaces++;
+        return { ...side, material: toNorm };
+      }
+      return side;
+    }),
+  });
+
+  return {
+    doc: {
+      ...doc,
+      solids: doc.solids.map(mapSolid),
+      entities: doc.entities.map((e) =>
+        e.solids ? { ...e, solids: e.solids.map(mapSolid) } : e
+      ),
+    },
+    replacedFaces,
+  };
+}
+
+export function computeMapStats(doc: HammerMapDocument): HammerMapStats {
+  let minX = Infinity,
+    minY = Infinity,
+    minZ = Infinity;
+  let maxX = -Infinity,
+    maxY = -Infinity,
+    maxZ = -Infinity;
+  let totalFaces = 0;
+  let brushEntities = 0;
+  let lightmapTexels = 0;
+
+  const inspectSolid = (solid: VmfSolid) => {
+    const b = getSolidBounds(solid);
+    if (b.min[0] < minX) minX = b.min[0];
+    if (b.min[1] < minY) minY = b.min[1];
+    if (b.min[2] < minZ) minZ = b.min[2];
+    if (b.max[0] > maxX) maxX = b.max[0];
+    if (b.max[1] > maxY) maxY = b.max[1];
+    if (b.max[2] > maxZ) maxZ = b.max[2];
+    const faces = buildSolidFaces(solid, 512);
+    totalFaces += faces.length;
+    for (const f of faces) {
+      const side = solid.sides.find((s) => s.id === f.sideId);
+      const lms = Math.max(1, side?.lightmapscale || 16);
+      // Rough face area via fan triangulation
+      let area = 0;
+      for (let i = 1; i < f.vertices.length - 1; i++) {
+        area += len(cross(sub(f.vertices[i], f.vertices[0]), sub(f.vertices[i + 1], f.vertices[0]))) * 0.5;
+      }
+      lightmapTexels += area / (lms * lms);
+    }
+  };
+
+  for (const s of doc.solids) inspectSolid(s);
+  for (const e of doc.entities) {
+    if (e.solids && e.solids.length > 0) {
+      brushEntities++;
+      for (const s of e.solids) inspectSolid(s);
+    }
+  }
+
+  if (!Number.isFinite(minX)) {
+    minX = minY = minZ = 0;
+    maxX = maxY = maxZ = 0;
+  }
+
+  const lightCount = doc.entities.filter((e) => e.classname.toLowerCase().startsWith('light')).length;
+  const propCount = doc.entities.filter((e) => e.classname.toLowerCase().startsWith('prop_')).length;
+
+  return {
+    worldSolids: doc.solids.length,
+    brushEntities,
+    pointEntities: doc.entities.length - brushEntities,
+    totalFaces,
+    uniqueMaterials: collectUsedMaterials(doc).length,
+    lightCount,
+    propCount,
+    boundsMin: [minX, minY, minZ],
+    boundsMax: [maxX, maxY, maxZ],
+    boundsSize: [maxX - minX, maxY - minY, maxZ - minZ],
+    estimatedLightmapMB: Number(((lightmapTexels * 4) / (1024 * 1024)).toFixed(2)),
+  };
+}
+
+/** Checks for potential Source map leaks (e.g. entities outside world bbox or missing skybox). */
+export function runEnhancedDiagnostics(doc: HammerMapDocument, fs: HammerProjectFS): HammerDiagnostic[] {
+  const base = runHammerDiagnostics(doc, fs);
+  const stats = computeMapStats(doc);
+
+  if (doc.solids.length > 0) {
+    const pad = 16;
+    const outsideEntities = doc.entities.filter((e) => {
+      if (e.solids && e.solids.length > 0) return false;
+      const o = parseVec3String(e.properties.origin, [0, 0, 0]);
+      return (
+        o[0] < stats.boundsMin[0] - pad ||
+        o[0] > stats.boundsMax[0] + pad ||
+        o[1] < stats.boundsMin[1] - pad ||
+        o[1] > stats.boundsMax[1] + pad ||
+        o[2] < stats.boundsMin[2] - pad ||
+        o[2] > stats.boundsMax[2] + 512
+      );
+    });
+    if (outsideEntities.length > 0) {
+      base.push({
+        severity: 'error',
+        title: `Possível leak: ${outsideEntities.length} entidade(s) fora do mapa`,
+        detail: `Entidades fora dos limites dos brushes: ${outsideEntities.slice(0, 3).map((e) => e.classname).join(', ')}.`,
+      });
+    }
+
+    const usedMats = collectUsedMaterials(doc);
+    if (!usedMats.some((m) => m.includes('toolsskybox'))) {
+      base.push({
+        severity: 'warn',
+        title: 'Sem brushes tools/toolsskybox',
+        detail: 'Se o mapa for externo, feche-o com skybox para evitar leaks no VBSP.',
+      });
+    }
+  }
+
+  // Invalid / extreme coordinate check
+  const hasExtremeCoords =
+    Math.max(
+      Math.abs(stats.boundsMin[0]),
+      Math.abs(stats.boundsMin[1]),
+      Math.abs(stats.boundsMin[2]),
+      Math.abs(stats.boundsMax[0]),
+      Math.abs(stats.boundsMax[1]),
+      Math.abs(stats.boundsMax[2])
+    ) > 16000;
+  if (hasExtremeCoords) {
+    base.push({
+      severity: 'error',
+      title: 'Geometria próxima ou fora do limite (±16384 u)',
+      detail: 'Reduza ou centralize o mapa para evitar falhas no VBSP.',
+    });
+  }
+
+  return base;
+}
+
+/** Parses Source _light "R G B [intensity]" string into hex color + scalar intensity. */
+export function parseSourceLightColor(raw?: string): { colorHex: string; intensity: number } {
+  if (!raw) return { colorHex: '#ffe4b5', intensity: 1.5 };
+  const nums = raw.trim().split(/\s+/).map(Number).filter((n) => Number.isFinite(n));
+  const r = Math.max(0, Math.min(255, Math.round(nums[0] ?? 255)));
+  const g = Math.max(0, Math.min(255, Math.round(nums[1] ?? 228)));
+  const b = Math.max(0, Math.min(255, Math.round(nums[2] ?? 181)));
+  const rawInt = nums[3] ?? 250;
+  const toHex = (c: number) => c.toString(16).padStart(2, '0');
+  return {
+    colorHex: `#${toHex(r)}${toHex(g)}${toHex(b)}`,
+    intensity: Math.max(0.25, Math.min(6, rawInt / 160)),
+  };
+}
+

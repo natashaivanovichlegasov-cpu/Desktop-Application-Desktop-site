@@ -1,10 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  DEFAULT_VISGROUPS,
   buildSolidFaces,
   getSolidBounds,
+  isEntityVisible,
   parseVec3String,
+  type BrushShape,
   type HammerMapDocument,
   type Vec3,
+  type VisGroupFlags,
 } from '../lib/hammer/vmfEngine';
 
 export type OrthoAxis = 'top' | 'front' | 'side';
@@ -14,11 +18,15 @@ export interface HammerViewport2DProps {
   doc: HammerMapDocument;
   gridSize: number;
   activeTool: 'select' | 'block' | 'texture' | 'entity';
+  brushShape?: BrushShape;
+  visGroups?: VisGroupFlags;
   selectedSolidId: number | null;
   selectedEntityId: number | null;
   onSelectSolid: (solidId: number | null) => void;
   onSelectEntity: (entityId: number | null) => void;
+  onDragStart?: () => void;
   onMoveSolid: (solidId: number, delta: Vec3) => void;
+  onResizeSolid?: (solidId: number, newMin: Vec3, newMax: Vec3) => void;
   onMoveEntity: (entityId: number, delta: Vec3) => void;
   onCreateBox: (min: Vec3, max: Vec3) => void;
   onPlaceEntity?: (origin: Vec3) => void;
@@ -29,6 +37,8 @@ const AXIS_LABELS: Record<OrthoAxis, { label: string; u: string; v: string }> = 
   front: { label: 'Frente (X/Z)', u: 'X', v: 'Z' },
   side: { label: 'Lateral (Y/Z)', u: 'Y', v: 'Z' },
 };
+
+type HandleId = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
 
 function projectTo2D(pt: Vec3, axis: OrthoAxis): [number, number] {
   if (axis === 'top') return [pt[0], -pt[1]];
@@ -42,6 +52,33 @@ function unprojectDelta(du: number, dv: number, axis: OrthoAxis): Vec3 {
   return [0, du, -dv];
 }
 
+function apply2DBoundsTo3D(
+  origMin: Vec3,
+  origMax: Vec3,
+  minU: number,
+  maxU: number,
+  minV: number,
+  maxV: number,
+  axis: OrthoAxis
+): [Vec3, Vec3] {
+  if (axis === 'top') {
+    return [
+      [minU, -maxV, origMin[2]],
+      [maxU, -minV, origMax[2]],
+    ];
+  }
+  if (axis === 'front') {
+    return [
+      [minU, origMin[1], -maxV],
+      [maxU, origMax[1], -minV],
+    ];
+  }
+  return [
+    [origMin[0], minU, -maxV],
+    [origMax[0], maxU, -minV],
+  ];
+}
+
 function snap(val: number, step: number): number {
   const s = Math.max(1, step);
   return Math.round(val / s) * s;
@@ -52,11 +89,15 @@ export function HammerViewport2D({
   doc,
   gridSize,
   activeTool,
+  brushShape = 'box',
+  visGroups = DEFAULT_VISGROUPS,
   selectedSolidId,
   selectedEntityId,
   onSelectSolid,
   onSelectEntity,
+  onDragStart,
   onMoveSolid,
+  onResizeSolid,
   onMoveEntity,
   onCreateBox,
   onPlaceEntity,
@@ -71,6 +112,7 @@ export function HammerViewport2D({
   });
   const [size, setSize] = useState({ w: 400, h: 300 });
   const [cursorWorld, setCursorWorld] = useState<[number, number] | null>(null);
+  const [hoverCursor, setHoverCursor] = useState<string>('default');
   const [draftBox, setDraftBox] = useState<{
     u1: number;
     v1: number;
@@ -79,7 +121,7 @@ export function HammerViewport2D({
   } | null>(null);
 
   const dragRef = useRef<{
-    mode: 'pan' | 'move-solid' | 'move-entity' | 'block';
+    mode: 'pan' | 'move-solid' | 'resize-solid' | 'move-entity' | 'block';
     startScreenX: number;
     startScreenY: number;
     startCx: number;
@@ -89,6 +131,14 @@ export function HammerViewport2D({
     appliedU: number;
     appliedV: number;
     targetId: number | null;
+    handleId?: HandleId;
+    origMin?: Vec3;
+    origMax?: Vec3;
+    origMinU?: number;
+    origMaxU?: number;
+    origMinV?: number;
+    origMaxV?: number;
+    dirtyCommitted?: boolean;
   } | null>(null);
 
   useEffect(() => {
@@ -116,7 +166,34 @@ export function HammerViewport2D({
     (sy - size.h / 2) / view.zoom + view.cy,
   ];
 
-  // Draw orthographic grid + brushes + entities
+  const getSelectionHandles = (solidId: number | null) => {
+    if (solidId === null) return null;
+    const solid = doc.solids.find((s) => s.id === solidId);
+    if (!solid) return null;
+    const b = getSolidBounds(solid);
+    const [u1, v1] = projectTo2D(b.min, axis);
+    const [u2, v2] = projectTo2D(b.max, axis);
+    const minU = Math.min(u1, u2);
+    const maxU = Math.max(u1, u2);
+    const minV = Math.min(v1, v2);
+    const maxV = Math.max(v1, v2);
+    const midU = (minU + maxU) / 2;
+    const midV = (minV + maxV) / 2;
+
+    const list: Array<{ id: HandleId; u: number; v: number; cursor: string }> = [
+      { id: 'nw', u: minU, v: minV, cursor: 'nwse-resize' },
+      { id: 'n', u: midU, v: minV, cursor: 'ns-resize' },
+      { id: 'ne', u: maxU, v: minV, cursor: 'nesw-resize' },
+      { id: 'e', u: maxU, v: midV, cursor: 'ew-resize' },
+      { id: 'se', u: maxU, v: maxV, cursor: 'nwse-resize' },
+      { id: 's', u: midU, v: maxV, cursor: 'ns-resize' },
+      { id: 'sw', u: minU, v: maxV, cursor: 'nesw-resize' },
+      { id: 'w', u: minU, v: midV, cursor: 'ew-resize' },
+    ];
+    return { solid, bounds: b, minU, maxU, minV, maxV, list };
+  };
+
+  // Draw orthographic grid + brushes + resize handles + entities
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -130,7 +207,6 @@ export function HammerViewport2D({
     ctx.fillStyle = '#090d13';
     ctx.fillRect(0, 0, size.w, size.h);
 
-    // Choose readable grid step so lines never turn into solid mush
     let step = Math.max(4, gridSize);
     while (step * view.zoom < 12) step *= 2;
     const major = step * 8;
@@ -142,7 +218,6 @@ export function HammerViewport2D({
     const startV = Math.floor(minV / step) * step;
 
     ctx.lineWidth = 1;
-    // Minor grid
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.11)';
     ctx.beginPath();
     for (let u = startU; u <= maxU; u += step) {
@@ -159,7 +234,6 @@ export function HammerViewport2D({
     }
     ctx.stroke();
 
-    // Major grid
     ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)';
     ctx.beginPath();
     for (let u = Math.floor(minU / major) * major; u <= maxU; u += major) {
@@ -184,12 +258,12 @@ export function HammerViewport2D({
     ctx.lineTo(size.w, Math.round(oy) + 0.5);
     ctx.stroke();
 
-    // Draw solids (unselected first, selected last on top)
+    // Draw solids
     const drawSolid = (solid: HammerMapDocument['solids'][number], selected: boolean) => {
       const faces = buildSolidFaces(solid, 512);
       ctx.strokeStyle = selected ? '#f59e0b' : '#cbd5e1';
       ctx.lineWidth = selected ? 2 : 1;
-      ctx.fillStyle = selected ? 'rgba(245, 158, 11, 0.12)' : 'rgba(255, 255, 255, 0.02)';
+      ctx.fillStyle = selected ? 'rgba(245, 158, 11, 0.14)' : 'rgba(255, 255, 255, 0.02)';
 
       for (const face of faces) {
         if (face.vertices.length < 3) continue;
@@ -206,14 +280,56 @@ export function HammerViewport2D({
       }
     };
 
-    for (const s of doc.solids) {
-      if (s.id !== selectedSolidId) drawSolid(s, false);
+    if (visGroups.world) {
+      for (const s of doc.solids) {
+        if (s.id !== selectedSolidId) drawSolid(s, false);
+      }
     }
-    const sel = doc.solids.find((s) => s.id === selectedSolidId);
-    if (sel) drawSolid(sel, true);
+    if (visGroups.brushEntities) {
+      for (const ent of doc.entities) {
+        if (ent.solids) {
+          for (const s of ent.solids) {
+            if (s.id !== selectedSolidId) drawSolid(s, false);
+          }
+        }
+      }
+    }
 
-    // Draw entities
+    const sel = doc.solids.find((s) => s.id === selectedSolidId);
+    if (sel) {
+      drawSolid(sel, true);
+      // 8 interactive resize handles
+      const selInfo = getSelectionHandles(sel.id);
+      if (selInfo) {
+        const [sx1, sy1] = worldToScreen(selInfo.minU, selInfo.minV);
+        const [sx2, sy2] = worldToScreen(selInfo.maxU, selInfo.maxV);
+        ctx.setLineDash([4, 3]);
+        ctx.strokeStyle = 'rgba(251, 191, 36, 0.8)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(sx1 - 2, sy1 - 2, sx2 - sx1 + 4, sy2 - sy1 + 4);
+        ctx.setLineDash([]);
+
+        for (const h of selInfo.list) {
+          const [hx, hy] = worldToScreen(h.u, h.v);
+          ctx.fillStyle = '#0f172a';
+          ctx.strokeStyle = '#fbbf24';
+          ctx.lineWidth = 1.5;
+          ctx.fillRect(hx - 4, hy - 4, 8, 8);
+          ctx.strokeRect(hx - 4, hy - 4, 8, 8);
+        }
+
+        const wu = Math.round(selInfo.maxU - selInfo.minU);
+        const wv = Math.round(selInfo.maxV - selInfo.minV);
+        ctx.fillStyle = '#fde68a';
+        ctx.font = '600 10px monospace';
+        ctx.fillText(`${wu} × ${wv} u`, sx1 + 4, Math.max(14, sy1 - 6));
+      }
+    }
+
+    // Draw point entities
     for (const ent of doc.entities) {
+      if (ent.solids && ent.solids.length > 0) continue;
+      if (!isEntityVisible(ent, visGroups)) continue;
       const origin = parseVec3String(ent.properties.origin, [0, 0, 0]);
       const [u, v] = projectTo2D(origin, axis);
       const [sx, sy] = worldToScreen(u, v);
@@ -244,7 +360,7 @@ export function HammerViewport2D({
       }
     }
 
-    // Draw active block creation preview
+    // Draw active shape creation preview
     if (draftBox) {
       const [sx1, sy1] = worldToScreen(draftBox.u1, draftBox.v1);
       const [sx2, sy2] = worldToScreen(draftBox.u2, draftBox.v2);
@@ -257,8 +373,32 @@ export function HammerViewport2D({
       ctx.strokeStyle = '#38bdf8';
       ctx.lineWidth = 1.5;
       ctx.fillStyle = 'rgba(56, 189, 248, 0.14)';
-      ctx.fillRect(rx, ry, rw, rh);
-      ctx.strokeRect(rx, ry, rw, rh);
+
+      if (axis === 'top' && brushShape.startsWith('cylinder')) {
+        const seg = brushShape === 'cylinder8' ? 8 : brushShape === 'cylinder12' ? 12 : 16;
+        const cx = rx + rw / 2;
+        const cy = ry + rh / 2;
+        ctx.beginPath();
+        for (let i = 0; i <= seg; i++) {
+          const a = (i / seg) * Math.PI * 2;
+          const px = cx + (Math.cos(a) * rw) / 2;
+          const py = cy + (Math.sin(a) * rh) / 2;
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      } else {
+        ctx.fillRect(rx, ry, rw, rh);
+        ctx.strokeRect(rx, ry, rw, rh);
+        if (brushShape === 'ramp') {
+          ctx.beginPath();
+          ctx.moveTo(rx, ry + rh);
+          ctx.lineTo(rx + rw, ry);
+          ctx.stroke();
+        }
+      }
       ctx.setLineDash([]);
 
       const wu = Math.abs(draftBox.u2 - draftBox.u1);
@@ -267,7 +407,35 @@ export function HammerViewport2D({
       ctx.font = '600 11px monospace';
       ctx.fillText(`${wu} × ${wv} u`, rx + 6, Math.max(14, ry - 6));
     }
-  }, [axis, doc, gridSize, selectedSolidId, selectedEntityId, size, view, draftBox]);
+  }, [axis, doc, gridSize, visGroups, brushShape, selectedSolidId, selectedEntityId, size, view, draftBox]);
+
+  const fitViewToMap = () => {
+    if (doc.solids.length === 0) {
+      setView({ cx: 0, cy: 0, zoom: 0.36 });
+      return;
+    }
+    let minU = Infinity,
+      maxU = -Infinity,
+      minV = Infinity,
+      maxV = -Infinity;
+    for (const s of doc.solids) {
+      const b = getSolidBounds(s);
+      const [u1, v1] = projectTo2D(b.min, axis);
+      const [u2, v2] = projectTo2D(b.max, axis);
+      minU = Math.min(minU, u1, u2);
+      maxU = Math.max(maxU, u1, u2);
+      minV = Math.min(minV, v1, v2);
+      maxV = Math.max(maxV, v1, v2);
+    }
+    const spanU = Math.max(128, maxU - minU);
+    const spanV = Math.max(128, maxV - minV);
+    const zoom = Math.max(0.06, Math.min(2.0, Math.min((size.w * 0.8) / spanU, (size.h * 0.8) / spanV)));
+    setView({
+      cx: (minU + maxU) / 2,
+      cy: (minV + maxV) / 2,
+      zoom,
+    });
+  };
 
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
     e.preventDefault();
@@ -276,7 +444,7 @@ export function HammerViewport2D({
     const sy = e.clientY - rect.top;
     const [wu, wv] = screenToWorld(sx, sy);
     const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
-    const nextZoom = Math.max(0.06, Math.min(4.0, view.zoom * factor));
+    const nextZoom = Math.max(0.04, Math.min(5.0, view.zoom * factor));
     setView({
       zoom: nextZoom,
       cx: wu - (sx - size.w / 2) / nextZoom,
@@ -291,7 +459,6 @@ export function HammerViewport2D({
     const [wu, wv] = screenToWorld(sx, sy);
     e.currentTarget.setPointerCapture(e.pointerId);
 
-    // Right or middle drag pans viewport
     if (e.button === 1 || e.button === 2) {
       dragRef.current = {
         mode: 'pan',
@@ -333,18 +500,49 @@ export function HammerViewport2D({
       const su = snap(wu, gridSize);
       const sv = snap(wv, gridSize);
       const origin: Vec3 =
-        axis === 'top'
-          ? [su, -sv, 16]
-          : axis === 'front'
-            ? [su, 0, -sv]
-            : [0, su, -sv];
+        axis === 'top' ? [su, -sv, 16] : axis === 'front' ? [su, 0, -sv] : [0, su, -sv];
       onPlaceEntity(origin);
       return;
+    }
+
+    // Check resize handles on currently selected solid first
+    if (activeTool === 'select' && onResizeSolid && selectedSolidId !== null) {
+      const selInfo = getSelectionHandles(selectedSolidId);
+      if (selInfo) {
+        for (const h of selInfo.list) {
+          const [hx, hy] = worldToScreen(h.u, h.v);
+          if (Math.abs(sx - hx) <= 8 && Math.abs(sy - hy) <= 8) {
+            dragRef.current = {
+              mode: 'resize-solid',
+              startScreenX: sx,
+              startScreenY: sy,
+              startCx: view.cx,
+              startCy: view.cy,
+              startU: wu,
+              startV: wv,
+              appliedU: 0,
+              appliedV: 0,
+              targetId: selInfo.solid.id,
+              handleId: h.id,
+              origMin: selInfo.bounds.min,
+              origMax: selInfo.bounds.max,
+              origMinU: selInfo.minU,
+              origMaxU: selInfo.maxU,
+              origMinV: selInfo.minV,
+              origMaxV: selInfo.maxV,
+              dirtyCommitted: false,
+            };
+            return;
+          }
+        }
+      }
     }
 
     // Hit-test entities first
     for (let i = doc.entities.length - 1; i >= 0; i--) {
       const ent = doc.entities[i];
+      if (ent.solids && ent.solids.length > 0) continue;
+      if (!isEntityVisible(ent, visGroups)) continue;
       const [eu, ev] = projectTo2D(parseVec3String(ent.properties.origin, [0, 0, 0]), axis);
       const [esx, esy] = worldToScreen(eu, ev);
       if (Math.abs(sx - esx) <= 9 && Math.abs(sy - esy) <= 9) {
@@ -360,46 +558,50 @@ export function HammerViewport2D({
           appliedU: 0,
           appliedV: 0,
           targetId: ent.id,
+          dirtyCommitted: false,
         };
         return;
       }
     }
 
-    // Hit-test solids (topmost/smallest area first so inner crates beat large floor slab)
-    const candidates = doc.solids
-      .map((s) => {
-        const b = getSolidBounds(s);
-        const [u1, v1] = projectTo2D(b.min, axis);
-        const [u2, v2] = projectTo2D(b.max, axis);
-        const minU = Math.min(u1, u2);
-        const maxU = Math.max(u1, u2);
-        const minV = Math.min(v1, v2);
-        const maxV = Math.max(v1, v2);
-        return {
-          solid: s,
-          inside: wu >= minU && wu <= maxU && wv >= minV && wv <= maxV,
-          area: (maxU - minU) * (maxV - minV),
-        };
-      })
-      .filter((c) => c.inside)
-      .sort((a, b) => a.area - b.area);
+    // Hit-test world solids (smallest area wins so crates beat floor slab)
+    if (visGroups.world) {
+      const candidates = doc.solids
+        .map((s) => {
+          const b = getSolidBounds(s);
+          const [u1, v1] = projectTo2D(b.min, axis);
+          const [u2, v2] = projectTo2D(b.max, axis);
+          const minU = Math.min(u1, u2);
+          const maxU = Math.max(u1, u2);
+          const minV = Math.min(v1, v2);
+          const maxV = Math.max(v1, v2);
+          return {
+            solid: s,
+            inside: wu >= minU && wu <= maxU && wv >= minV && wv <= maxV,
+            area: (maxU - minU) * (maxV - minV),
+          };
+        })
+        .filter((c) => c.inside)
+        .sort((a, b) => a.area - b.area);
 
-    if (candidates.length > 0) {
-      const hit = candidates[0].solid;
-      onSelectSolid(hit.id);
-      dragRef.current = {
-        mode: 'move-solid',
-        startScreenX: sx,
-        startScreenY: sy,
-        startCx: view.cx,
-        startCy: view.cy,
-        startU: wu,
-        startV: wv,
-        appliedU: 0,
-        appliedV: 0,
-        targetId: hit.id,
-      };
-      return;
+      if (candidates.length > 0) {
+        const hit = candidates[0].solid;
+        onSelectSolid(hit.id);
+        dragRef.current = {
+          mode: 'move-solid',
+          startScreenX: sx,
+          startScreenY: sy,
+          startCx: view.cx,
+          startCy: view.cy,
+          startU: wu,
+          startV: wv,
+          appliedU: 0,
+          appliedV: 0,
+          targetId: hit.id,
+          dirtyCommitted: false,
+        };
+        return;
+      }
     }
 
     onSelectSolid(null);
@@ -414,7 +616,24 @@ export function HammerViewport2D({
     setCursorWorld([snap(wu, gridSize), snap(wv, gridSize)]);
 
     const drag = dragRef.current;
-    if (!drag) return;
+    if (!drag) {
+      // Update cursor when hovering a resize handle
+      if (activeTool === 'select' && onResizeSolid && selectedSolidId !== null) {
+        const selInfo = getSelectionHandles(selectedSolidId);
+        if (selInfo) {
+          const hit = selInfo.list.find((h) => {
+            const [hx, hy] = worldToScreen(h.u, h.v);
+            return Math.abs(sx - hx) <= 8 && Math.abs(sy - hy) <= 8;
+          });
+          setHoverCursor(hit ? hit.cursor : 'default');
+          return;
+        }
+      }
+      setHoverCursor(
+        activeTool === 'block' ? 'crosshair' : activeTool === 'entity' ? 'cell' : 'default'
+      );
+      return;
+    }
 
     if (drag.mode === 'pan') {
       setView((prev) => ({
@@ -429,12 +648,54 @@ export function HammerViewport2D({
         u2: snap(wu, gridSize),
         v2: snap(wv, gridSize),
       });
+    } else if (
+      drag.mode === 'resize-solid' &&
+      drag.targetId !== null &&
+      drag.handleId &&
+      drag.origMin &&
+      drag.origMax &&
+      drag.origMinU !== undefined &&
+      drag.origMaxU !== undefined &&
+      drag.origMinV !== undefined &&
+      drag.origMaxV !== undefined &&
+      onResizeSolid
+    ) {
+      const su = snap(wu, gridSize);
+      const sv = snap(wv, gridSize);
+      let nextMinU = drag.origMinU;
+      let nextMaxU = drag.origMaxU;
+      let nextMinV = drag.origMinV;
+      let nextMaxV = drag.origMaxV;
+      const minSpan = Math.max(4, gridSize);
+      if (drag.handleId.includes('w')) nextMinU = Math.min(su, nextMaxU - minSpan);
+      if (drag.handleId.includes('e')) nextMaxU = Math.max(su, nextMinU + minSpan);
+      if (drag.handleId.includes('n')) nextMinV = Math.min(sv, nextMaxV - minSpan);
+      if (drag.handleId.includes('s')) nextMaxV = Math.max(sv, nextMinV + minSpan);
+
+      if (!drag.dirtyCommitted) {
+        drag.dirtyCommitted = true;
+        onDragStart?.();
+      }
+      const [newMin, newMax] = apply2DBoundsTo3D(
+        drag.origMin,
+        drag.origMax,
+        nextMinU,
+        nextMaxU,
+        nextMinV,
+        nextMaxV,
+        axis
+      );
+      onResizeSolid(drag.targetId, newMin, newMax);
     } else if ((drag.mode === 'move-solid' || drag.mode === 'move-entity') && drag.targetId !== null) {
       const totalDu = snap(wu - drag.startU, gridSize);
       const totalDv = snap(wv - drag.startV, gridSize);
       const stepDu = totalDu - drag.appliedU;
       const stepDv = totalDv - drag.appliedV;
       if (stepDu !== 0 || stepDv !== 0) {
+        if (!drag.dirtyCommitted) {
+          drag.dirtyCommitted = true;
+          onDragStart?.();
+        }
         drag.appliedU = totalDu;
         drag.appliedV = totalDv;
         const delta = unprojectDelta(stepDu, stepDv, axis);
@@ -487,19 +748,35 @@ export function HammerViewport2D({
         onPointerLeave={() => setCursorWorld(null)}
         onContextMenu={(e) => e.preventDefault()}
         className={`h-full w-full select-none ${
-          activeTool === 'block'
+          hoverCursor === 'crosshair'
             ? 'cursor-crosshair'
-            : activeTool === 'entity'
+            : hoverCursor === 'cell'
               ? 'cursor-cell'
-              : 'cursor-default'
+              : hoverCursor === 'nwse-resize'
+                ? 'cursor-nwse-resize'
+                : hoverCursor === 'nesw-resize'
+                  ? 'cursor-nesw-resize'
+                  : hoverCursor === 'ew-resize'
+                    ? 'cursor-ew-resize'
+                    : hoverCursor === 'ns-resize'
+                      ? 'cursor-ns-resize'
+                      : 'cursor-default'
         }`}
       />
       <div className="pointer-events-none absolute left-2 top-1.5 rounded bg-slate-950/80 px-1.5 py-0.5 font-mono-wiki text-[10px] font-semibold text-cyan-300">
         {info.label}
       </div>
+      <button
+        type="button"
+        onClick={fitViewToMap}
+        title="Enquadrar mapa inteiro nesta vista"
+        className="absolute right-1.5 top-1.5 rounded border border-slate-700/80 bg-slate-950/80 px-1.5 py-0.5 font-mono-wiki text-[9px] text-slate-300 hover:border-cyan-400/70 hover:text-cyan-200"
+      >
+        Enquadrar
+      </button>
       {cursorWorld && (
         <div className="pointer-events-none absolute bottom-1.5 right-2 rounded bg-slate-950/75 px-1.5 py-0.5 font-mono-wiki text-[10px] text-slate-300">
-          {info.u}: {cursorWorld[0]} · {info.v}: {axis === 'top' ? -cursorWorld[1] : -cursorWorld[1]} · Grade {gridSize}
+          {info.u}: {cursorWorld[0]} · {info.v}: {-cursorWorld[1]} · Grade {gridSize}
         </div>
       )}
     </div>

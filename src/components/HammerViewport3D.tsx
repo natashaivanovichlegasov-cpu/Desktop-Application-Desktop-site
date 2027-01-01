@@ -3,10 +3,16 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import {
+  DEFAULT_VISGROUPS,
   buildSolidFaces,
+  getSolidBounds,
+  isEntityVisible,
+  isMaterialVisible,
+  parseSourceLightColor,
   parseVec3String,
   sourceToThree,
   type HammerMapDocument,
+  type VisGroupFlags,
   type VmfSolid,
 } from '../lib/hammer/vmfEngine';
 import type { HammerTextureCache } from '../lib/hammer/textureCache';
@@ -20,6 +26,9 @@ export interface HammerViewport3DProps {
   textureCache: HammerTextureCache;
   fsRevision: number;
   displayMode: ViewportDisplayMode;
+  visGroups?: VisGroupFlags;
+  previewLights?: boolean;
+  showGrid?: boolean;
   selectedSolidId: number | null;
   selectedSideId: number | null;
   selectedEntityId: number | null;
@@ -28,6 +37,13 @@ export interface HammerViewport3DProps {
   onPaintFace?: (solidId: number, sideId: number) => void;
   activeTool: 'select' | 'block' | 'texture' | 'entity';
   resetCameraSignal?: number;
+  frameSelectionSignal?: number;
+}
+
+interface CachedSolidEntry {
+  sig: string;
+  group: THREE.Group;
+  materialMeshes: Array<{ mesh: THREE.Mesh; solid: VmfSolid; sideId: number; material: string }>;
 }
 
 function detectSoftwareGl(renderer: THREE.WebGLRenderer): boolean {
@@ -40,6 +56,16 @@ function detectSoftwareGl(renderer: THREE.WebGLRenderer): boolean {
   } catch {
     return false;
   }
+}
+
+function buildSolidSignature(solid: VmfSolid, displayMode: ViewportDisplayMode, visKey: string): string {
+  const parts = [displayMode, visKey, String(solid.id)];
+  for (const s of solid.sides) {
+    parts.push(
+      `${s.id}:${s.material}:${s.uaxis.x},${s.uaxis.y},${s.uaxis.z},${s.uaxis.offset},${s.uaxis.scale}:${s.vaxis.x},${s.vaxis.y},${s.vaxis.z},${s.vaxis.offset},${s.vaxis.scale}:${s.plane[0][0]},${s.plane[0][1]},${s.plane[0][2]},${s.plane[1][0]},${s.plane[1][1]},${s.plane[1][2]},${s.plane[2][0]},${s.plane[2][1]},${s.plane[2][2]}`
+    );
+  }
+  return parts.join('|');
 }
 
 function createSolidFaceGeometry(
@@ -56,7 +82,6 @@ function createSolidFaceGeometry(
   const normals: number[] = [];
   const threeNorm = sourceToThree(face.normal);
 
-  // Fan triangulation for convex polygon
   const v0 = sourceToThree(face.vertices[0]);
   const uv0 = face.uvs[0];
   for (let i = 1; i < face.vertices.length - 1; i++) {
@@ -111,6 +136,9 @@ export function HammerViewport3D({
   textureCache,
   fsRevision,
   displayMode,
+  visGroups = DEFAULT_VISGROUPS,
+  previewLights = false,
+  showGrid = true,
   selectedSolidId,
   selectedSideId,
   selectedEntityId,
@@ -119,6 +147,7 @@ export function HammerViewport3D({
   onPaintFace,
   activeTool,
   resetCameraSignal = 0,
+  frameSelectionSignal = 0,
 }: HammerViewport3DProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
@@ -127,18 +156,26 @@ export function HammerViewport3D({
   const controlsRef = useRef<OrbitControls | null>(null);
   const brushGroupRef = useRef<THREE.Group | null>(null);
   const entityGroupRef = useRef<THREE.Group | null>(null);
+  const lightPreviewGroupRef = useRef<THREE.Group | null>(null);
   const highlightGroupRef = useRef<THREE.Group | null>(null);
+  const hoverGroupRef = useRef<THREE.Group | null>(null);
+  const gridRef = useRef<THREE.GridHelper | null>(null);
+  const axesRef = useRef<THREE.AxesHelper | null>(null);
   const requestRenderRef = useRef<() => void>(() => {});
   const sharedMaterialsRef = useRef<Set<THREE.Material>>(new Set());
+  const solidCacheRef = useRef<Map<number, CachedSolidEntry>>(new Map());
+  const lastFsRevRef = useRef<number>(fsRevision);
+  const hoveredFaceRef = useRef<string | null>(null);
+  const isPointerInsideRef = useRef(false);
 
-  // Latest callbacks ref to avoid re-creating WebGL context on selection/tool changes
   const stateRef = useRef({
     onSelectSolid,
     onSelectEntity,
     onPaintFace,
     activeTool,
+    doc,
   });
-  stateRef.current = { onSelectSolid, onSelectEntity, onPaintFace, activeTool };
+  stateRef.current = { onSelectSolid, onSelectEntity, onPaintFace, activeTool, doc };
 
   // One-time Three.js scene initialization
   useEffect(() => {
@@ -168,26 +205,24 @@ export function HammerViewport3D({
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color('#131b26');
-    scene.fog = new THREE.Fog('#131b26', 1800, 6200);
+    scene.fog = new THREE.Fog('#131b26', 2000, 7000);
 
-    // PMREM studio environment for metallic props & cubemaps
     const pmrem = new THREE.PMREMGenerator(renderer);
     const envTarget = pmrem.fromScene(new RoomEnvironment(), 0.04);
     scene.environment = envTarget.texture;
     pmrem.dispose();
 
-    const camera = new THREE.PerspectiveCamera(60, width / height, 2, 16000);
+    const camera = new THREE.PerspectiveCamera(60, width / height, 2, 20000);
     camera.position.set(560, 420, 620);
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.target.set(0, 64, 0);
     controls.enableDamping = true;
     controls.dampingFactor = 0.08;
-    controls.maxDistance = 8000;
-    controls.minDistance = 24;
+    controls.maxDistance = 12000;
+    controls.minDistance = 16;
     controls.update();
 
-    // Lighting: warm sun key + cool sky hemisphere fill
     const hemi = new THREE.HemisphereLight('#c7dcf5', '#3d372e', 0.85);
     scene.add(hemi);
 
@@ -211,7 +246,6 @@ export function HammerViewport3D({
     rim.position.set(-600, 320, -700);
     scene.add(rim);
 
-    // Subtle ground reference grid matching Source units
     const grid = new THREE.GridHelper(2048, 32, '#2e4765', '#1d2838');
     grid.position.y = -32.5;
     scene.add(grid);
@@ -222,10 +256,11 @@ export function HammerViewport3D({
 
     const brushGroup = new THREE.Group();
     const entityGroup = new THREE.Group();
+    const lightPreviewGroup = new THREE.Group();
     const highlightGroup = new THREE.Group();
-    scene.add(brushGroup, entityGroup, highlightGroup);
+    const hoverGroup = new THREE.Group();
+    scene.add(brushGroup, entityGroup, lightPreviewGroup, highlightGroup, hoverGroup);
 
-    // Shared display-mode materials (disposed on unmount)
     const shadedMat = new THREE.MeshStandardMaterial({
       color: '#9aa7b8',
       roughness: 0.78,
@@ -235,7 +270,15 @@ export function HammerViewport3D({
       color: '#38bdf8',
       wireframe: true,
     });
-    sharedMaterialsRef.current = new Set([shadedMat, wireMat]);
+    const hoverMat = new THREE.MeshBasicMaterial({
+      color: '#22d3ee',
+      transparent: true,
+      opacity: 0.24,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -3,
+    });
+    sharedMaterialsRef.current = new Set([shadedMat, wireMat, hoverMat]);
 
     sceneRef.current = scene;
     rendererRef.current = renderer;
@@ -243,31 +286,105 @@ export function HammerViewport3D({
     controlsRef.current = controls;
     brushGroupRef.current = brushGroup;
     entityGroupRef.current = entityGroup;
+    lightPreviewGroupRef.current = lightPreviewGroup;
     highlightGroupRef.current = highlightGroup;
+    hoverGroupRef.current = hoverGroup;
+    gridRef.current = grid;
+    axesRef.current = axes;
 
-    // Coalesced on-demand rendering loop (only runs frames while damping/dirty)
+    // On-demand coalesced rendering + WASD fly navigation when keys are held
     let rafId: number | null = null;
     let disposed = false;
+    let lastTime = performance.now();
+    const pressedKeys = new Set<string>();
+    const forwardVec = new THREE.Vector3();
+    const rightVec = new THREE.Vector3();
+    const moveVec = new THREE.Vector3();
+    const upVec = new THREE.Vector3(0, 1, 0);
 
-    const renderFrame = () => {
+    const applyFlyMovement = (dt: number): boolean => {
+      if (pressedKeys.size === 0) return false;
+      const speed = (pressedKeys.has('shift') ? 1050 : 420) * Math.min(dt, 0.05);
+      camera.getWorldDirection(forwardVec).normalize();
+      rightVec.crossVectors(forwardVec, upVec).normalize();
+      moveVec.set(0, 0, 0);
+      if (pressedKeys.has('w')) moveVec.add(forwardVec);
+      if (pressedKeys.has('s')) moveVec.sub(forwardVec);
+      if (pressedKeys.has('d')) moveVec.add(rightVec);
+      if (pressedKeys.has('a')) moveVec.sub(rightVec);
+      if (pressedKeys.has('e')) moveVec.y += 1;
+      if (pressedKeys.has('q')) moveVec.y -= 1;
+      if (moveVec.lengthSq() === 0) return false;
+      moveVec.normalize().multiplyScalar(speed);
+      camera.position.add(moveVec);
+      controls.target.add(moveVec);
+      return true;
+    };
+
+    const renderFrame = (now?: number) => {
       rafId = null;
       if (disposed) return;
-      const moved = controls.update();
+      const ts = now ?? performance.now();
+      const dt = (ts - lastTime) / 1000;
+      lastTime = ts;
+
+      const flyMoved = applyFlyMovement(dt);
+      const orbitMoved = controls.update();
       renderer.render(scene, camera);
-      if (moved) {
+
+      if (flyMoved || orbitMoved || pressedKeys.size > 0) {
         rafId = window.requestAnimationFrame(renderFrame);
       }
     };
 
     const requestRender = () => {
       if (disposed || rafId !== null) return;
+      lastTime = performance.now();
       rafId = window.requestAnimationFrame(renderFrame);
     };
     requestRenderRef.current = requestRender;
 
     controls.addEventListener('change', requestRender);
 
-    // Raycast click detection (ignore drags)
+    const isEditableFocused = () => {
+      const el = document.activeElement;
+      if (!el) return false;
+      const tag = el.tagName.toLowerCase();
+      return tag === 'input' || tag === 'textarea' || tag === 'select' || (el as HTMLElement).isContentEditable;
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (isEditableFocused() || !isPointerInsideRef.current) return;
+      const k = e.key.toLowerCase();
+      if (['w', 'a', 's', 'd', 'q', 'e', 'shift'].includes(k)) {
+        pressedKeys.add(k);
+        requestRender();
+      }
+    };
+    const handleKeyUp = (e: KeyboardEvent) => {
+      pressedKeys.delete(e.key.toLowerCase());
+    };
+    const handleBlur = () => pressedKeys.clear();
+    const handleEnter = () => {
+      isPointerInsideRef.current = true;
+    };
+    const handleLeave = () => {
+      isPointerInsideRef.current = false;
+      pressedKeys.clear();
+      if (hoveredFaceRef.current) {
+        hoveredFaceRef.current = null;
+        disposeGroup(hoverGroup, sharedMaterialsRef.current);
+        requestRender();
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('blur', handleBlur);
+    container.addEventListener('pointerenter', handleEnter);
+    container.addEventListener('pointerleave', handleLeave);
+
+    // Raycast click & texture-tool hover highlight
     const raycaster = new THREE.Raycaster();
     const pointer = new THREE.Vector2();
     let downX = 0;
@@ -276,6 +393,48 @@ export function HammerViewport3D({
     const handlePointerDown = (e: PointerEvent) => {
       downX = e.clientX;
       downY = e.clientY;
+    };
+
+    const handlePointerMove = (e: PointerEvent) => {
+      if (stateRef.current.activeTool !== 'texture') {
+        if (hoveredFaceRef.current) {
+          hoveredFaceRef.current = null;
+          disposeGroup(hoverGroup, sharedMaterialsRef.current);
+          requestRender();
+        }
+        return;
+      }
+      const rect = renderer.domElement.getBoundingClientRect();
+      pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(pointer, camera);
+      const hits = raycaster.intersectObjects(brushGroup.children, true);
+      if (hits.length === 0) {
+        if (hoveredFaceRef.current) {
+          hoveredFaceRef.current = null;
+          disposeGroup(hoverGroup, sharedMaterialsRef.current);
+          requestRender();
+        }
+        return;
+      }
+      const meta = hits[0].object.userData as { kind?: string; solidId?: number; sideId?: number };
+      const faceKey = `${meta.solidId}:${meta.sideId}`;
+      if (meta.kind === 'solid' && meta.solidId !== undefined && meta.sideId !== undefined && hoveredFaceRef.current !== faceKey) {
+        hoveredFaceRef.current = faceKey;
+        disposeGroup(hoverGroup, sharedMaterialsRef.current);
+        const solid =
+          stateRef.current.doc.solids.find((s) => s.id === meta.solidId) ||
+          stateRef.current.doc.entities.flatMap((en) => en.solids || []).find((s) => s.id === meta.solidId);
+        if (solid) {
+          const geo = createSolidFaceGeometry(solid, meta.sideId, 512);
+          if (geo) {
+            const mesh = new THREE.Mesh(geo, hoverMat);
+            mesh.renderOrder = 9;
+            hoverGroup.add(mesh);
+            requestRender();
+          }
+        }
+      }
     };
 
     const handlePointerUp = (e: PointerEvent) => {
@@ -314,6 +473,7 @@ export function HammerViewport3D({
     };
 
     renderer.domElement.addEventListener('pointerdown', handlePointerDown);
+    renderer.domElement.addEventListener('pointermove', handlePointerMove);
     renderer.domElement.addEventListener('pointerup', handlePointerUp);
 
     const resizeObserver = new ResizeObserver((entries) => {
@@ -330,19 +490,30 @@ export function HammerViewport3D({
 
     requestRender();
 
+    const cacheMap = solidCacheRef.current;
     return () => {
       disposed = true;
       if (rafId !== null) window.cancelAnimationFrame(rafId);
       resizeObserver.disconnect();
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('blur', handleBlur);
+      container.removeEventListener('pointerenter', handleEnter);
+      container.removeEventListener('pointerleave', handleLeave);
       controls.removeEventListener('change', requestRender);
       renderer.domElement.removeEventListener('pointerdown', handlePointerDown);
+      renderer.domElement.removeEventListener('pointermove', handlePointerMove);
       renderer.domElement.removeEventListener('pointerup', handlePointerUp);
       controls.dispose();
+      cacheMap.clear();
       disposeGroup(brushGroup, sharedMaterialsRef.current);
       disposeGroup(entityGroup, sharedMaterialsRef.current);
+      disposeGroup(lightPreviewGroup, sharedMaterialsRef.current);
       disposeGroup(highlightGroup, sharedMaterialsRef.current);
+      disposeGroup(hoverGroup, sharedMaterialsRef.current);
       shadedMat.dispose();
       wireMat.dispose();
+      hoverMat.dispose();
       envTarget.dispose();
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
@@ -350,6 +521,13 @@ export function HammerViewport3D({
       }
     };
   }, [textureCache]);
+
+  // Toggle grid & axes visibility
+  useEffect(() => {
+    if (gridRef.current) gridRef.current.visible = showGrid;
+    if (axesRef.current) axesRef.current.visible = showGrid;
+    requestRenderRef.current();
+  }, [showGrid]);
 
   // Camera reset trigger
   useEffect(() => {
@@ -363,27 +541,99 @@ export function HammerViewport3D({
     requestRenderRef.current();
   }, [resetCameraSignal]);
 
-  // Rebuild world + brush entity solids whenever map doc, display mode, or mounted assets change
+  // Frame selection trigger ("F" key or toolbar button)
+  useEffect(() => {
+    if (frameSelectionSignal === 0) return;
+    const camera = cameraRef.current;
+    const controls = controlsRef.current;
+    if (!camera || !controls) return;
+
+    let target: THREE.Vector3 | null = null;
+    let radius = 260;
+
+    if (selectedSolidId !== null) {
+      const solid =
+        doc.solids.find((s) => s.id === selectedSolidId) ||
+        doc.entities.flatMap((e) => e.solids || []).find((s) => s.id === selectedSolidId);
+      if (solid) {
+        const b = getSolidBounds(solid);
+        const c = sourceToThree(b.center);
+        target = new THREE.Vector3(c[0], c[1], c[2]);
+        radius = Math.max(120, Math.hypot(b.size[0], b.size[1], b.size[2]) * 1.15);
+      }
+    } else if (selectedEntityId !== null) {
+      const ent = doc.entities.find((e) => e.id === selectedEntityId);
+      if (ent) {
+        const c = sourceToThree(parseVec3String(ent.properties.origin, [0, 0, 0]));
+        target = new THREE.Vector3(c[0], c[1] + 24, c[2]);
+        radius = 180;
+      }
+    } else if (doc.solids.length > 0) {
+      target = new THREE.Vector3(0, 64, 0);
+      radius = 760;
+    }
+
+    if (target) {
+      const dir = camera.position.clone().sub(controls.target).normalize();
+      if (dir.lengthSq() < 0.1) dir.set(0.7, 0.5, 0.7).normalize();
+      controls.target.copy(target);
+      camera.position.copy(target).addScaledVector(dir, radius);
+      controls.update();
+      requestRenderRef.current();
+    }
+  }, [frameSelectionSignal, selectedSolidId, selectedEntityId, doc]);
+
+  // Incremental brush mesh builder with per-solid caching for fast editing
   useEffect(() => {
     const brushGroup = brushGroupRef.current;
     if (!brushGroup) return;
 
     let cancelled = false;
-    disposeGroup(brushGroup, sharedMaterialsRef.current);
-
     const [shadedMat, wireMat] = Array.from(sharedMaterialsRef.current);
-    const allSolids: VmfSolid[] = [...doc.solids];
-    for (const ent of doc.entities) {
-      if (ent.solids) {
-        allSolids.push(...ent.solids);
+    const cache = solidCacheRef.current;
+
+    // Flush cache when fsRevision changes (new VPK/live folder textures)
+    if (lastFsRevRef.current !== fsRevision) {
+      lastFsRevRef.current = fsRevision;
+      for (const entry of cache.values()) {
+        brushGroup.remove(entry.group);
+        disposeGroup(entry.group, sharedMaterialsRef.current);
+      }
+      cache.clear();
+    }
+
+    const visKey = `${visGroups.nodraw ? 1 : 0}${visGroups.clip ? 1 : 0}${visGroups.trigger ? 1 : 0}${visGroups.skybox ? 1 : 0}`;
+    const visibleSolids: VmfSolid[] = [];
+    if (visGroups.world) visibleSolids.push(...doc.solids);
+    if (visGroups.brushEntities) {
+      for (const ent of doc.entities) {
+        if (ent.solids) visibleSolids.push(...ent.solids);
       }
     }
 
-    const materialMeshes = new Map<string, Array<{ mesh: THREE.Mesh; solid: VmfSolid; sideId: number }>>();
+    const activeIds = new Set<number>();
+    const toResolve = new Map<string, Array<{ mesh: THREE.Mesh; solid: VmfSolid; sideId: number }>>();
 
-    for (const solid of allSolids) {
+    for (const solid of visibleSolids) {
+      activeIds.add(solid.id);
+      const sig = buildSolidSignature(solid, displayMode, visKey);
+      const existing = cache.get(solid.id);
+      if (existing && existing.sig === sig) {
+        continue;
+      }
+
+      if (existing) {
+        brushGroup.remove(existing.group);
+        disposeGroup(existing.group, sharedMaterialsRef.current);
+        cache.delete(solid.id);
+      }
+
+      const solidGroup = new THREE.Group();
+      const materialMeshes: CachedSolidEntry['materialMeshes'] = [];
       const faces = buildSolidFaces(solid, 512);
+
       for (const face of faces) {
+        if (!isMaterialVisible(face.material, visGroups)) continue;
         const placeholder = textureCache.getSyncPlaceholder(face.material);
         const geo = createSolidFaceGeometry(solid, face.sideId, placeholder.width);
         if (!geo) continue;
@@ -404,19 +654,33 @@ export function HammerViewport3D({
           sideId: face.sideId,
           material: face.material,
         };
-        brushGroup.add(mesh);
+        solidGroup.add(mesh);
 
-        const list = materialMeshes.get(face.material) ?? [];
-        list.push({ mesh, solid, sideId: face.sideId });
-        materialMeshes.set(face.material, list);
+        if (displayMode === 'textured') {
+          materialMeshes.push({ mesh, solid, sideId: face.sideId, material: face.material });
+          const list = toResolve.get(face.material) ?? [];
+          list.push({ mesh, solid, sideId: face.sideId });
+          toResolve.set(face.material, list);
+        }
+      }
+
+      brushGroup.add(solidGroup);
+      cache.set(solid.id, { sig, group: solidGroup, materialMeshes });
+    }
+
+    // Remove solids that were deleted or hidden by VisGroups
+    for (const [id, entry] of cache) {
+      if (!activeIds.has(id)) {
+        brushGroup.remove(entry.group);
+        disposeGroup(entry.group, sharedMaterialsRef.current);
+        cache.delete(id);
       }
     }
 
     requestRenderRef.current();
 
-    if (displayMode === 'textured') {
-      // Asynchronously decode VMT/VTF/PNG textures from VPK or mounted folders
-      const tasks = Array.from(materialMeshes.entries()).map(async ([matName, items]) => {
+    if (displayMode === 'textured' && toResolve.size > 0) {
+      const tasks = Array.from(toResolve.entries()).map(async ([matName, items]) => {
         const resolved = await textureCache.resolveMaterial(matName, projectFs);
         if (cancelled) return;
         for (const item of items) {
@@ -437,17 +701,24 @@ export function HammerViewport3D({
     return () => {
       cancelled = true;
     };
-  }, [doc, projectFs, textureCache, fsRevision, displayMode]);
+  }, [doc, projectFs, textureCache, fsRevision, displayMode, visGroups]);
 
-  // Rebuild point entity markers (player start, lights, cubemaps, static props sized from real MDL header)
+  // Rebuild point entity markers + optional dynamic light previews
   useEffect(() => {
     const entityGroup = entityGroupRef.current;
-    if (!entityGroup) return;
+    const lightGroup = lightPreviewGroupRef.current;
+    if (!entityGroup || !lightGroup) return;
 
     let cancelled = false;
     disposeGroup(entityGroup, sharedMaterialsRef.current);
+    lightGroup.clear();
+
+    let addedLights = 0;
 
     for (const ent of doc.entities) {
+      if (ent.solids && ent.solids.length > 0) continue;
+      if (!isEntityVisible(ent, visGroups)) continue;
+
       const originSrc = parseVec3String(ent.properties.origin, [0, 0, 0]);
       const pos = sourceToThree(originSrc);
       const angles = parseVec3String(ent.properties.angles, [0, 0, 0]);
@@ -485,17 +756,25 @@ export function HammerViewport3D({
         markerGroup.add(body, head, facing);
       } else if (cls.startsWith('light')) {
         const isEnv = cls === 'light_environment';
+        const lInfo = parseSourceLightColor(ent.properties._light);
         const bulb = new THREE.Mesh(
           new THREE.SphereGeometry(isEnv ? 16 : 11, 14, 12),
           new THREE.MeshStandardMaterial({
-            color: isEnv ? '#fde047' : '#fdba74',
-            emissive: isEnv ? '#f59e0b' : '#fb923c',
-            emissiveIntensity: 0.85,
+            color: lInfo.colorHex,
+            emissive: lInfo.colorHex,
+            emissiveIntensity: 0.9,
             roughness: 0.2,
           })
         );
         tagChild(bulb);
         markerGroup.add(bulb);
+
+        if (previewLights && !isEnv && addedLights < 8) {
+          const ptLight = new THREE.PointLight(lInfo.colorHex, lInfo.intensity * 18000, 900, 2);
+          ptLight.position.set(pos[0], pos[1], pos[2]);
+          lightGroup.add(ptLight);
+          addedLights++;
+        }
       } else if (cls === 'env_cubemap') {
         const sphere = new THREE.Mesh(
           new THREE.SphereGeometry(14, 18, 14),
@@ -563,7 +842,7 @@ export function HammerViewport3D({
     return () => {
       cancelled = true;
     };
-  }, [doc.entities, projectFs, fsRevision]);
+  }, [doc.entities, projectFs, fsRevision, visGroups, previewLights]);
 
   // Selection highlight wireframe overlay
   useEffect(() => {
@@ -639,9 +918,10 @@ export function HammerViewport3D({
     <div ref={containerRef} className="relative h-full w-full overflow-hidden bg-[#131b26]">
       <div className="pointer-events-none absolute left-2 top-2 rounded bg-slate-950/80 px-2 py-0.5 font-mono-wiki text-[10px] font-semibold uppercase tracking-wide text-amber-300">
         3D · {displayMode === 'textured' ? 'Texturizado' : displayMode === 'shaded' ? 'Sombreado' : 'Aramado'}
+        {previewLights ? ' · Luzes' : ''}
       </div>
       <div className="pointer-events-none absolute bottom-2 right-2 rounded bg-slate-950/75 px-2 py-0.5 font-mono-wiki text-[10px] text-slate-300">
-        Arraste: girar · Scroll: zoom · Botão direito: mover
+        WASD/QE: voar · Shift: rápido · Arraste: orbitar · F: focar
       </div>
     </div>
   );

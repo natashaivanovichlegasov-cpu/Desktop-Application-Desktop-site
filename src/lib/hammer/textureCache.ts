@@ -246,12 +246,47 @@ async function decodeImageBytesToCanvas(bytes: Uint8Array, ext: string): Promise
   return canvas;
 }
 
+export type TextureFilterMode = 'smooth' | 'pixel';
+
 export class HammerTextureCache {
   private cache = new Map<string, CachedMaterialEntry>();
+  private normalTextures = new Map<string, THREE.Texture>();
+  private inflight = new Map<string, Promise<CachedMaterialEntry>>();
   private maxAnisotropy = 4;
+  private filterMode: TextureFilterMode = 'smooth';
 
   setMaxAnisotropy(value: number) {
     this.maxAnisotropy = Math.max(1, Math.min(16, value || 4));
+  }
+
+  setFilterMode(mode: TextureFilterMode) {
+    if (this.filterMode === mode) return;
+    this.filterMode = mode;
+    for (const item of this.cache.values()) {
+      if (item.texture) {
+        this.applyFiltering(item.texture);
+      }
+    }
+    for (const nTex of this.normalTextures.values()) {
+      this.applyFiltering(nTex);
+    }
+  }
+
+  getFilterMode(): TextureFilterMode {
+    return this.filterMode;
+  }
+
+  private applyFiltering(tex: THREE.Texture) {
+    if (this.filterMode === 'pixel') {
+      tex.magFilter = THREE.NearestFilter;
+      tex.minFilter = THREE.NearestMipmapLinearFilter;
+      tex.anisotropy = 1;
+    } else {
+      tex.magFilter = THREE.LinearFilter;
+      tex.minFilter = THREE.LinearMipmapLinearFilter;
+      tex.anisotropy = this.maxAnisotropy;
+    }
+    tex.needsUpdate = true;
   }
 
   clear() {
@@ -259,7 +294,12 @@ export class HammerTextureCache {
       item.texture?.dispose();
       item.material.dispose();
     }
+    for (const nTex of this.normalTextures.values()) {
+      nTex.dispose();
+    }
     this.cache.clear();
+    this.normalTextures.clear();
+    this.inflight.clear();
   }
 
   invalidate(materialName?: string) {
@@ -274,6 +314,17 @@ export class HammerTextureCache {
       existing.material.dispose();
       this.cache.delete(key);
     }
+    const normTex = this.normalTextures.get(key);
+    if (normTex) {
+      normTex.dispose();
+      this.normalTextures.delete(key);
+    }
+    this.inflight.delete(key);
+  }
+
+  getCachedEntry(materialName: string): CachedMaterialEntry | null {
+    const key = normalizeMaterialKey(materialName).replace(/^materials\//i, '');
+    return this.cache.get(key) ?? null;
   }
 
   getSyncPlaceholder(materialName: string): CachedMaterialEntry {
@@ -286,7 +337,7 @@ export class HammerTextureCache {
     tex.colorSpace = THREE.SRGBColorSpace;
     tex.wrapS = THREE.RepeatWrapping;
     tex.wrapT = THREE.RepeatWrapping;
-    tex.anisotropy = this.maxAnisotropy;
+    this.applyFiltering(tex);
 
     const isTool =
       key.startsWith('tools/toolstrigger') ||
@@ -325,12 +376,25 @@ export class HammerTextureCache {
       return cached;
     }
 
+    const pending = this.inflight.get(key);
+    if (pending) return pending;
+
+    const task = this.decodeMaterialInternal(key, fs).finally(() => {
+      this.inflight.delete(key);
+    });
+    this.inflight.set(key, task);
+    return task;
+  }
+
+  private async decodeMaterialInternal(
+    key: string,
+    fs: HammerProjectFS
+  ): Promise<CachedMaterialEntry> {
     const vmt = await fs.loadParsedVmt(key);
     const texTarget = vmt?.baseTexture || key;
     const texEntry = fs.findTextureEntry(texTarget);
 
     if (!texEntry) {
-      // Keep procedural placeholder (with VMT info attached if available)
       const fallback = this.getSyncPlaceholder(key);
       if (vmt) {
         fallback.vmt = vmt;
@@ -347,12 +411,36 @@ export class HammerTextureCache {
       tex.colorSpace = THREE.SRGBColorSpace;
       tex.wrapS = THREE.RepeatWrapping;
       tex.wrapT = THREE.RepeatWrapping;
-      tex.anisotropy = this.maxAnisotropy;
-      tex.needsUpdate = true;
+      this.applyFiltering(tex);
+
+      // Optional VMT $bumpmap normal texture decoding
+      let normalMap: THREE.Texture | null = null;
+      if (vmt?.bumpMap) {
+        const bumpEntry = fs.findTextureEntry(vmt.bumpMap);
+        if (bumpEntry) {
+          try {
+            const bumpBytes = await bumpEntry.readBytes();
+            const bumpCanvas = await decodeImageBytesToCanvas(bumpBytes, bumpEntry.ext);
+            const nTex = new THREE.CanvasTexture(bumpCanvas);
+            nTex.colorSpace = THREE.NoColorSpace;
+            nTex.wrapS = THREE.RepeatWrapping;
+            nTex.wrapT = THREE.RepeatWrapping;
+            this.applyFiltering(nTex);
+            const prevNorm = this.normalTextures.get(key);
+            if (prevNorm) prevNorm.dispose();
+            this.normalTextures.set(key, nTex);
+            normalMap = nTex;
+          } catch {
+            // Skip unreadable bump maps without blocking base diffuse material
+          }
+        }
+      }
 
       const transparent = Boolean(vmt?.translucent);
       const mat = new THREE.MeshStandardMaterial({
         map: tex,
+        normalMap: normalMap ?? undefined,
+        normalScale: normalMap ? new THREE.Vector2(0.8, 0.8) : undefined,
         roughness: key.includes('metal') ? 0.35 : 0.82,
         metalness: key.includes('metal') ? 0.65 : 0.05,
         transparent,
@@ -370,7 +458,6 @@ export class HammerTextureCache {
       const tCtx = thumbCanvas.getContext('2d')!;
       tCtx.drawImage(canvas, 0, 0, 96, 96);
 
-      // Replace previous placeholder
       const old = this.cache.get(key);
       if (old) {
         old.texture?.dispose();

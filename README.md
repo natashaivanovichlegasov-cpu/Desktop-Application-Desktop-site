@@ -81,7 +81,7 @@ Conta com autenticação **Google Sign-In**, personalização individual persist
 - **CAD WAZ 3D**: modelagem paramétrica mecânica 3D com peças, materiais e exportação STL/GLB.
 - **Editor VTF**: editor de texturas Valve Texture Format com compressão DXT e normal maps.
 - **BSPSRC**: descompilador Source Engine BSP para Hammer VMF com visualização 2D.
-- **Hammer Online**: editor Valve Hammer no navegador com 4 vistas (3D Three.js + Topo/Frente/Lateral), abertura de arquivos `.vpk` (simples ou multi-part `*_dir.vpk`), pasta de modelos `.mdl`, conexão à pasta raiz do projeto em tempo real (leitura/escrita), decodificação de texturas `.vtf`/`.vmt`, importação `.vmf`/`.bsp` e geração de scripts VBSP/VVIS/VRAD.
+- **Hammer Online**: editor Valve Hammer no navegador com 4 vistas (3D Three.js com cache incremental, navegação `WASD`/`QE`, normal maps `$bumpmap` e pré-visualização de luzes + 2D com 8 alças de redimensionamento), histórico Desfazer/Refazer (`Ctrl+Z`/`Ctrl+Y`), formas (`Bloco`, `Rampa`, `Cilindro`), **Make Hollow**, **Tie to Entity**, **Face Edit Sheet** (escala/shift/rotação/Fit e substituição em lote de texturas), **VisGroups** & outliner da cena, detecção de *leaks* e estatísticas de lightmap, leitura de `.vpk`, pasta de modelos `.mdl`, pasta raiz em tempo real e scripts `VBSP`/`VVIS`/`VRAD`.
 
 ### Utilitários
 - **Bloco de Notas**: editor multi-abas com suporte a Markdown, busca regex e salvamento automático.

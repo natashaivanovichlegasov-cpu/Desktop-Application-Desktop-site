@@ -1,12 +1,26 @@
 import { describe, expect, it } from 'vitest';
 import {
+  DEFAULT_VISGROUPS,
   buildSolidFaces,
+  cloneSolidWithNewIds,
+  computeMapStats,
   createBoxSolid,
+  createCylinderSolid,
   createStarterHammerMap,
+  fitTextureToSolidFace,
   generateCompileScripts,
+  getSolidBounds,
+  isMaterialVisible,
+  makeSolidHollow,
+  parseSourceLightColor,
   parseVmf,
+  replaceMaterialInMap,
+  runEnhancedDiagnostics,
   runHammerDiagnostics,
   serializeVmf,
+  setSolidBounds,
+  snapSolidToGrid,
+  updateSideTextureTransform,
 } from '../../src/lib/hammer/vmfEngine';
 import {
   HammerProjectFS,
@@ -163,5 +177,83 @@ describe('Valve Hammer parsers & VMF engine', () => {
     expect(scripts.bat).toContain('vbsp.exe');
     expect(scripts.bat).toContain('-threads 6 -fast');
     expect(scripts.sh).toContain('#!/usr/bin/env bash');
+  });
+
+  it('creates convex cylinder brushes with N side walls plus top and bottom caps', () => {
+    const cyl = createCylinderSolid(10, [-64, -64, 0], [64, 64, 128], 8, 'dev/dev_metal', 11);
+    const faces = buildSolidFaces(cyl, 256);
+    expect(faces).toHaveLength(10); // 8 sides + top + bottom
+    const b = getSolidBounds(cyl);
+    expect(Math.round(b.size[2])).toBe(128);
+  });
+
+  it('makes a solid hollow into 6 enclosing wall brushes', () => {
+    const room = createBoxSolid(1, [-128, -128, 0], [128, 128, 128], 'dev/dev_concrete', 2);
+    const { solids } = makeSolidHollow(room, 16, 100);
+    expect(solids).toHaveLength(6);
+    const ids = new Set(solids.map((s) => s.id));
+    expect(ids.size).toBe(6);
+  });
+
+  it('resizes, snaps to grid, and clones solids with unique IDs', () => {
+    const box = createBoxSolid(1, [0, 0, 0], [64, 64, 64], 'dev/dev_crate', 2);
+    const resized = setSolidBounds(box, [0, 0, 0], [128, 96, 32]);
+    expect(getSolidBounds(resized).size).toEqual([128, 96, 32]);
+
+    const oddBox = createBoxSolid(2, [3, 5, 7], [67, 69, 71], 'dev/dev_crate', 10);
+    const snapped = snapSolidToGrid(oddBox, 16);
+    expect(getSolidBounds(snapped).min).toEqual([0, 0, 0]);
+
+    const { solid: cloned } = cloneSolidWithNewIds(box, 500);
+    expect(cloned.id).toBe(500);
+    expect(cloned.sides.every((s) => s.id > 500)).toBe(true);
+  });
+
+  it('supports face UV rotation/scale, Fit, and batch material replace', () => {
+    const box = createBoxSolid(1, [0, 0, 0], [256, 256, 128], 'dev/dev_brick', 2);
+    const fitted = fitTextureToSolidFace(box, 2, 256, 256);
+    const topSide = fitted.sides.find((s) => s.id === 2)!;
+    expect(topSide.uaxis.scale).toBeCloseTo(1, 3);
+    expect(topSide.vaxis.scale).toBeCloseTo(1, 3);
+
+    const rotated = updateSideTextureTransform(topSide, { rotation: 90, lightmapscale: 8 });
+    expect(rotated.rotation).toBe(90);
+    expect(rotated.lightmapscale).toBe(8);
+
+    const starter = createStarterHammerMap();
+    const { doc: updated, replacedFaces } = replaceMaterialInMap(
+      starter,
+      'dev/dev_crate',
+      'dev/dev_metal'
+    );
+    expect(replacedFaces).toBeGreaterThanOrEqual(18);
+    expect(updated.solids.some((s) => s.sides.some((sd) => sd.material === 'dev/dev_crate'))).toBe(false);
+  });
+
+  it('filters VisGroups, parses Source _light color, computes stats, and detects potential leaks', () => {
+    expect(isMaterialVisible('tools/toolsnodraw', { ...DEFAULT_VISGROUPS, nodraw: false })).toBe(false);
+    expect(isMaterialVisible('dev/dev_concrete', { ...DEFAULT_VISGROUPS, nodraw: false })).toBe(true);
+
+    const light = parseSourceLightColor('255 128 0 320');
+    expect(light.colorHex).toBe('#ff8000');
+    expect(light.intensity).toBeCloseTo(2, 2);
+
+    const starter = createStarterHammerMap();
+    const stats = computeMapStats(starter);
+    expect(stats.worldSolids).toBe(starter.solids.length);
+    expect(stats.totalFaces).toBeGreaterThan(50);
+    expect(stats.estimatedLightmapMB).toBeGreaterThan(0);
+
+    // Move an entity way outside map bounds to trigger leak heuristic
+    const leakingMap = {
+      ...starter,
+      entities: [
+        ...starter.entities,
+        { id: 999, classname: 'info_target', properties: { origin: '5000 5000 5000' } },
+      ],
+    };
+    const fs = new HammerProjectFS();
+    const diags = runEnhancedDiagnostics(leakingMap, fs);
+    expect(diags.some((d) => d.severity === 'error' && d.title.includes('leak'))).toBe(true);
   });
 });
