@@ -12,7 +12,11 @@ import {
   ShieldOff,
 } from 'lucide-react';
 import { ASSETS } from '../lib/assets';
-import { ENCRYPTION_MIN_PASSWORD_LENGTH } from '../lib/cryptoBox';
+import {
+  ENCRYPTION_MIN_DIGITS,
+  ENCRYPTION_MIN_PASSWORD_LENGTH,
+  validateEncryptionPassword,
+} from '../lib/cryptoBox';
 import { DATABASE_DISPLAY_NAME } from '../lib/firebase';
 
 export type AuthGatePhase = 'loading' | 'signed_out' | 'setup' | 'unlock' | 'ready';
@@ -49,16 +53,15 @@ export function AuthGateScreen({
   const [localError, setLocalError] = useState<string | null>(null);
 
   const displayedError = localError || errorMessage;
+  const passwordCheck = validateEncryptionPassword(password);
 
   const handleEnableEncryptionSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLocalError(null);
     onClearError();
 
-    if (password.length < ENCRYPTION_MIN_PASSWORD_LENGTH) {
-      setLocalError(
-        `A senha de criptografia deve ter pelo menos ${ENCRYPTION_MIN_PASSWORD_LENGTH} caracteres.`
-      );
+    if (!passwordCheck.valid) {
+      setLocalError(passwordCheck.error);
       return;
     }
     if (password !== confirmPassword) {
@@ -284,6 +287,20 @@ export function AuthGateScreen({
                         {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                       </button>
                     </div>
+                    <ul className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-[11px]">
+                      <li className={passwordCheck.hasMinLength ? 'text-emerald-300' : 'text-slate-400'}>
+                        {passwordCheck.hasMinLength ? '✓' : '•'} Mínimo de {ENCRYPTION_MIN_PASSWORD_LENGTH} caracteres
+                      </li>
+                      <li className={passwordCheck.hasUppercase ? 'text-emerald-300' : 'text-slate-400'}>
+                        {passwordCheck.hasUppercase ? '✓' : '•'} Letra maiúscula
+                      </li>
+                      <li className={passwordCheck.hasLowercase ? 'text-emerald-300' : 'text-slate-400'}>
+                        {passwordCheck.hasLowercase ? '✓' : '•'} Letra minúscula
+                      </li>
+                      <li className={passwordCheck.hasMinDigits ? 'text-emerald-300' : 'text-slate-400'}>
+                        {passwordCheck.hasMinDigits ? '✓' : '•'} Ao menos {ENCRYPTION_MIN_DIGITS} números ({passwordCheck.digitCount}/{ENCRYPTION_MIN_DIGITS})
+                      </li>
+                    </ul>
                   </div>
 
                   <div>

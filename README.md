@@ -36,7 +36,7 @@ Conta com autenticação **Google Sign-In**, personalização individual persist
 
 ### Criptografia Opcional no Navegador (LGPD & Privacidade Zero-Knowledge)
 - **Escolha no primeiro acesso**: ao entrar pela primeira vez com a conta Google, o usuário escolhe entre:
-  - **Ativar criptografia com senha** (mínimo de **12 caracteres**), cifrando todas as preferências, notas, desenhos e backups antes de enviá-los ao Firestore.
+  - **Ativar criptografia com senha forte** (mínimo de **12 caracteres**, com **letras maiúsculas**, **minúsculas** e pelo menos **3 números**), cifrando todas as preferências, notas, desenhos e backups antes de enviá-los ao Firestore.
   - **Usar sem criptografia adicional**, com opção de ativar depois dentro do aplicativo **Chronus DB** (recriptografando os registros existentes).
 - **Especificações técnicas**:
   - Cifragem autenticada **AES-256-GCM** com vetor de inicialização (IV) aleatório de 12 bytes por gravação.
@@ -131,7 +131,7 @@ O servidor (`server.ts`) serve o aplicativo React/Vite na porta `3000` com prote
 
 - **Helmet (`serverSecurity.ts`)**: cabeçalhos HTTP de segurança (`Content-Security-Policy`, `X-Content-Type-Options`, `Referrer-Policy`, `Cross-Origin-Opener-Policy`, `Permissions-Policy` e `HSTS` em produção), compatíveis com pré-visualização em iframe e popup do Google Sign-In, além de limite de taxa (`60 req/min` por IP) em `/api/dictionary`.
 - **Proteção contra conteúdo inseguro (Writer & Vite)**: `sanitizeDocHtml` remove scripts, tags perigosas, eventos inline e estilos inseguros tanto ao carregar documentos/revisões quanto antes de renderizá-los no editor, e aplica `rel="noopener noreferrer"` em links externos. O Vite bloqueia o acesso direto a `.env*`, regras `.rules`, `server.ts`, `serverSecurity.ts` e arquivos de configuração/teste.
-- **Vitest (`vitest.config.ts`)**: **15 testes aprovados** (4 arquivos) cobrindo criptografia AES-256-GCM/PBKDF2 (12+ caracteres, senha incorreta, adulteração de ciphertext), sanitização HTML, validação de URLs, confinamento de caminhos, cabeçalhos Helmet, rate limiting e isolamento da galeria por conta Google.
+- **Vitest (`vitest.config.ts`)**: **15 testes aprovados** (4 arquivos) cobrindo criptografia AES-256-GCM/PBKDF2 (12+ caracteres, maiúscula, minúscula, 3+ números, senha incorreta, adulteração de ciphertext), sanitização HTML, validação de URLs, confinamento de caminhos, cabeçalhos Helmet, rate limiting e isolamento da galeria por conta Google.
 - **Playwright (`playwright.config.ts`)**: **4 testes HTTP aprovados** validando cabeçalhos Helmet, remoção de `X-Powered-By`, favicon, metadados, bloqueio de *path traversal* em `/music` e validação de entrada em `/api/dictionary`. O teste visual com navegador está pronto para execução em ambientes com Chromium instalado.
 - **Lighthouse CI (`.lighthouserc.json`)**: auditoria automatizada de acessibilidade, boas práticas, SEO e desempenho (com `aria-label` nos controles de visibilidade de senha, `theme-color` e `robots` configurados).
 - **Auditoria de dependências (`bun audit`)**: 612 pacotes verificados, **0 vulnerabilidades** conhecidas.

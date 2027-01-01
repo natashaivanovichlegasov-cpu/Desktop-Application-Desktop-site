@@ -15,7 +15,11 @@ import {
   ShieldOff,
   Trash2,
 } from 'lucide-react';
-import { ENCRYPTION_MIN_PASSWORD_LENGTH } from '../lib/cryptoBox';
+import {
+  ENCRYPTION_MIN_DIGITS,
+  ENCRYPTION_MIN_PASSWORD_LENGTH,
+  validateEncryptionPassword,
+} from '../lib/cryptoBox';
 import {
   DATABASE_DISPLAY_NAME,
   DATABASE_ID,
@@ -223,11 +227,9 @@ export function CloudSyncWindow({
   const handleEnableEncryptionSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!onEnableEncryption) return;
-    if (newEncPassword.length < ENCRYPTION_MIN_PASSWORD_LENGTH) {
-      notify(
-        'err',
-        `A senha de criptografia deve ter pelo menos ${ENCRYPTION_MIN_PASSWORD_LENGTH} caracteres.`
-      );
+    const check = validateEncryptionPassword(newEncPassword);
+    if (!check.valid) {
+      notify('err', check.error || 'A senha não atende aos requisitos mínimos.');
       return;
     }
     if (newEncPassword !== confirmEncPassword) {
@@ -595,6 +597,25 @@ export function CloudSyncWindow({
                           autoComplete="new-password"
                           className="rounded-lg border border-slate-300 bg-slate-50 px-3 py-1.5 dark:border-slate-700 dark:bg-slate-950"
                         />
+                        {(() => {
+                          const c = validateEncryptionPassword(newEncPassword);
+                          return (
+                            <ul className="grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] sm:col-span-2">
+                              <li className={c.hasMinLength ? 'text-emerald-700 dark:text-emerald-300' : 'text-slate-500 dark:text-slate-400'}>
+                                {c.hasMinLength ? '✓' : '•'} Mínimo de {ENCRYPTION_MIN_PASSWORD_LENGTH} caracteres
+                              </li>
+                              <li className={c.hasUppercase ? 'text-emerald-700 dark:text-emerald-300' : 'text-slate-500 dark:text-slate-400'}>
+                                {c.hasUppercase ? '✓' : '•'} Letra maiúscula
+                              </li>
+                              <li className={c.hasLowercase ? 'text-emerald-700 dark:text-emerald-300' : 'text-slate-500 dark:text-slate-400'}>
+                                {c.hasLowercase ? '✓' : '•'} Letra minúscula
+                              </li>
+                              <li className={c.hasMinDigits ? 'text-emerald-700 dark:text-emerald-300' : 'text-slate-500 dark:text-slate-400'}>
+                                {c.hasMinDigits ? '✓' : '•'} Ao menos {ENCRYPTION_MIN_DIGITS} números ({c.digitCount}/{ENCRYPTION_MIN_DIGITS})
+                              </li>
+                            </ul>
+                          );
+                        })()}
                         <div
                           role="alert"
                           className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] leading-relaxed text-amber-950 sm:col-span-2 dark:border-amber-500/40 dark:bg-amber-500/12 dark:text-amber-100"

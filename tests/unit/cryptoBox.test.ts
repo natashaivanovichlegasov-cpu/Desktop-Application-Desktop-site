@@ -3,17 +3,30 @@ import {
   createEncryptionSetup,
   decryptJson,
   ENCRYPTION_ITERATIONS,
+  ENCRYPTION_MIN_DIGITS,
   ENCRYPTION_MIN_PASSWORD_LENGTH,
   encryptJson,
   unlockWithPassword,
+  validateEncryptionPassword,
   WRONG_PASSWORD_MESSAGE,
 } from '../../src/lib/cryptoBox';
 
 describe('cryptoBox — criptografia AES-256-GCM e PBKDF2', () => {
-  it('exige senha com no mínimo 12 caracteres', async () => {
+  it('exige mínimo de 12 caracteres, maiúscula, minúscula e pelo menos 3 números', async () => {
     expect(ENCRYPTION_MIN_PASSWORD_LENGTH).toBe(12);
-    await expect(createEncryptionSetup('curta123')).rejects.toThrow(/12 caracteres/);
-    await expect(createEncryptionSetup('12345678901')).rejects.toThrow(/12 caracteres/);
+    expect(ENCRYPTION_MIN_DIGITS).toBe(3);
+
+    await expect(createEncryptionSetup('Curta123')).rejects.toThrow(/12 caracteres/);
+    await expect(createEncryptionSetup('semmaiuscula1234')).rejects.toThrow(/maiúscula/);
+    await expect(createEncryptionSetup('SEMMINUSCULA1234')).rejects.toThrow(/minúscula/);
+    await expect(createEncryptionSetup('SemTresNums12ab')).rejects.toThrow(/3 números/);
+
+    const ok = validateEncryptionPassword('ÁguaSegura2027');
+    expect(ok.valid).toBe(true);
+    expect(ok.hasMinLength).toBe(true);
+    expect(ok.hasUppercase).toBe(true);
+    expect(ok.hasLowercase).toBe(true);
+    expect(ok.hasMinDigits).toBe(true);
   });
 
   it('cria setup com salt e verificador únicos e desbloqueia com a senha correta', async () => {

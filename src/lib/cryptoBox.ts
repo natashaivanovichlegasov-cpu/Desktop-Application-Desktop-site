@@ -6,7 +6,42 @@
 
 export const ENCRYPTION_ITERATIONS = 210000;
 export const ENCRYPTION_MIN_PASSWORD_LENGTH = 12;
+export const ENCRYPTION_MIN_DIGITS = 3;
 export const VERIFIER_PLAINTEXT = 'WAZZIMA_CHRONUS_OK_V1';
+
+export interface PasswordValidationResult {
+  valid: boolean;
+  hasMinLength: boolean;
+  hasUppercase: boolean;
+  hasLowercase: boolean;
+  hasMinDigits: boolean;
+  digitCount: number;
+  error: string | null;
+}
+
+export function validateEncryptionPassword(password: string): PasswordValidationResult {
+  const hasMinLength = password.length >= ENCRYPTION_MIN_PASSWORD_LENGTH;
+  const hasUppercase = /\p{Lu}/u.test(password);
+  const hasLowercase = /\p{Ll}/u.test(password);
+  const digitCount = (password.match(/\d/g) ?? []).length;
+  const hasMinDigits = digitCount >= ENCRYPTION_MIN_DIGITS;
+
+  const missing: string[] = [];
+  if (!hasMinLength) missing.push(`no mínimo ${ENCRYPTION_MIN_PASSWORD_LENGTH} caracteres`);
+  if (!hasUppercase) missing.push('pelo menos 1 letra maiúscula');
+  if (!hasLowercase) missing.push('pelo menos 1 letra minúscula');
+  if (!hasMinDigits) missing.push(`pelo menos ${ENCRYPTION_MIN_DIGITS} números`);
+
+  return {
+    valid: missing.length === 0,
+    hasMinLength,
+    hasUppercase,
+    hasLowercase,
+    hasMinDigits,
+    digitCount,
+    error: missing.length > 0 ? `A senha deve conter: ${missing.join(', ')}.` : null,
+  };
+}
 
 export const WRONG_PASSWORD_MESSAGE =
   'Senha de criptografia incorreta. Os arquivos protegidos não puderam ser abertos.';
@@ -123,10 +158,9 @@ async function decryptString(
 export async function createEncryptionSetup(
   password: string
 ): Promise<EncryptionSetupResult> {
-  if (password.length < ENCRYPTION_MIN_PASSWORD_LENGTH) {
-    throw new Error(
-      `A senha de criptografia deve ter pelo menos ${ENCRYPTION_MIN_PASSWORD_LENGTH} caracteres.`
-    );
+  const check = validateEncryptionPassword(password);
+  if (!check.valid) {
+    throw new Error(check.error || 'A senha de criptografia não atende aos requisitos mínimos.');
   }
   const saltBytes = globalThis.crypto.getRandomValues(new Uint8Array(16));
   const key = await deriveKeyFromPassword(password, saltBytes, ENCRYPTION_ITERATIONS);
