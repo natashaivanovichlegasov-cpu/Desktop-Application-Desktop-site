@@ -1,0 +1,2639 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  Archive,
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  Copy,
+  Download,
+  Eye,
+  FileCode2,
+  FlipHorizontal,
+  FlipVertical,
+  FolderOpen,
+  Grid3x3,
+  Image as ImageIcon,
+  Layers,
+  Loader2,
+  Pause,
+  Play,
+  Plus,
+  Redo2,
+  RefreshCw,
+  Save,
+  ShieldCheck,
+  SkipBack,
+  SkipForward,
+  Sliders,
+  Sparkles,
+  Trash2,
+  Undo2,
+  Upload,
+  Wand2,
+  Wrench,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import {
+  analyzeRgbaAlpha,
+  buildVmtTexturePath,
+  computeAverageReflectivity,
+  computeMipmapCount,
+  computeMipmapSize,
+  createZipArchive,
+  decodeVtf,
+  encodeVtf,
+  estimateVtfFileSize,
+  formatVtfBytes,
+  generateMipmapChain,
+  generateVmtContent,
+  getVtfFormatLabel,
+  type MipmapFilterMode,
+  normalizeVmtTexturePath,
+  runVtfDiagnostics,
+  type VmtShaderKind,
+  type VtfDiagnosticIssue,
+  VTF_DEFAULT_SPRAY_FLAGS,
+  VTF_FLAG_LIST,
+  VTF_FLAGS,
+  VTF_FORMAT_LIST,
+  VTF_FORMAT_MAP,
+  VTF_POW2_SIZES,
+  VtfImageFormat,
+  type VtfResourceEntry,
+  type VtfVersionString,
+} from '../lib/vtf/vtfCodec';
+import {
+  applyImageAdjustments,
+  createProceduralVtfTemplate,
+  DEFAULT_VTF_ADJUSTMENTS,
+  extractAnimatedGifFrames,
+  extractVideoFrames,
+  generateNormalMapFromRgba,
+  loadImageBlobToRgba,
+  resizeRgbaViaCanvas,
+  rgbaToCanvas,
+  rgbaToDataUrl,
+  triggerBlobDownload,
+  type VtfFitMode,
+  type VtfImageAdjustments,
+  type VtfTemplateId,
+} from '../lib/vtf/canvasHelpers';
+
+interface VtfEditorWindowProps {
+  onDirtyChange?: (dirty: boolean) => void;
+}
+
+interface VtfFrameItem {
+  id: string;
+  label: string;
+  rgba: Uint8ClampedArray;
+  mipOverrides: Record<number, Uint8ClampedArray>;
+}
+
+type InspectorTab = 'format' | 'mipmaps' | 'flags' | 'adjust' | 'diagnose';
+type PreviewBgMode = 'checker' | 'dark' | 'light' | 'concrete';
+type ChannelViewMode = 'rgba' | 'r' | 'g' | 'b' | 'a';
+
+const TF2_SPRAY_LIMIT_BYTES = 512 * 1024;
+const MAX_HISTORY = 16;
+
+let frameIdSeq = 1;
+function nextFrameId(): string {
+  frameIdSeq += 1;
+  return `vtf-frame-${Date.now()}-${frameIdSeq}`;
+}
+
+function makeInitialFrame(width = 512, height = 512): VtfFrameItem {
+  return {
+    id: nextFrameId(),
+    label: 'Quadro 1',
+    rgba: createProceduralVtfTemplate('spray-logo', width, height),
+    mipOverrides: {},
+  };
+}
+
+function cloneFrames(list: VtfFrameItem[]): VtfFrameItem[] {
+  return list.map((f) => ({
+    ...f,
+    rgba: new Uint8ClampedArray(f.rgba),
+    mipOverrides: Object.fromEntries(
+      Object.entries(f.mipOverrides).map(([k, v]) => [Number(k), new Uint8ClampedArray(v)])
+    ),
+  }));
+}
+
+interface StatusBanner {
+  tone: 'info' | 'ok' | 'warn' | 'error';
+  text: string;
+}
+
+interface VtfPreset {
+  id: string;
+  label: string;
+  subtitle: string;
+  width: number;
+  height: number;
+  format: VtfImageFormat;
+  flags: number;
+  generateMipmaps: boolean;
+  version: VtfVersionString;
+}
+
+const VTF_PRESETS: VtfPreset[] = [
+  {
+    id: 'hammer-tf2',
+    label: 'Textura Hammer (TF2)',
+    subtitle: '512×512 · DXT1 · v7.2',
+    width: 512,
+    height: 512,
+    format: VtfImageFormat.DXT1,
+    flags: VTF_FLAGS.TRILINEAR | VTF_FLAGS.SRGB,
+    generateMipmaps: true,
+    version: '7.2',
+  },
+  {
+    id: 'tf2-spray',
+    label: 'Spray TF2 / Source',
+    subtitle: '512×512 · DXT5 · 8-bit α',
+    width: 512,
+    height: 512,
+    format: VtfImageFormat.DXT5,
+    flags: VTF_DEFAULT_SPRAY_FLAGS,
+    generateMipmaps: true,
+    version: '7.2',
+  },
+  {
+    id: 'tf2-spray-hd',
+    label: 'Spray HD (Retangular)',
+    subtitle: '1024×512 · DXT5',
+    width: 1024,
+    height: 512,
+    format: VtfImageFormat.DXT5,
+    flags: VTF_DEFAULT_SPRAY_FLAGS,
+    generateMipmaps: true,
+    version: '7.2',
+  },
+  {
+    id: 'classic-spray',
+    label: 'Spray Clássico',
+    subtitle: '256×256 · DXT5 · leve',
+    width: 256,
+    height: 256,
+    format: VtfImageFormat.DXT5,
+    flags: VTF_DEFAULT_SPRAY_FLAGS,
+    generateMipmaps: true,
+    version: '7.2',
+  },
+  {
+    id: 'world-texture',
+    label: 'Textura de Mapa',
+    subtitle: '512×512 · DXT1 · sRGB',
+    width: 512,
+    height: 512,
+    format: VtfImageFormat.DXT1,
+    flags: VTF_FLAGS.TRILINEAR | VTF_FLAGS.SRGB,
+    generateMipmaps: true,
+    version: '7.2',
+  },
+  {
+    id: 'normal-map',
+    label: 'Normal Map',
+    subtitle: '512×512 · BGR888 · Normal',
+    width: 512,
+    height: 512,
+    format: VtfImageFormat.BGR888,
+    flags: VTF_FLAGS.NORMAL | VTF_FLAGS.TRILINEAR,
+    generateMipmaps: true,
+    version: '7.4',
+  },
+  {
+    id: 'lossless',
+    label: 'Sem Perda (HQ)',
+    subtitle: '512×512 · RGBA8888',
+    width: 512,
+    height: 512,
+    format: VtfImageFormat.RGBA8888,
+    flags: VTF_FLAGS.CLAMPS | VTF_FLAGS.CLAMPT | VTF_FLAGS.EIGHTBITALPHA | VTF_FLAGS.NOLOD,
+    generateMipmaps: true,
+    version: '7.4',
+  },
+];
+
+const PREVIEW_BG_STYLE: Record<PreviewBgMode, React.CSSProperties> = {
+  checker: {
+    backgroundImage:
+      'linear-gradient(45deg, #334155 25%, transparent 25%), linear-gradient(-45deg, #334155 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #334155 75%), linear-gradient(-45deg, transparent 75%, #334155 75%)',
+    backgroundSize: '20px 20px',
+    backgroundPosition: '0 0, 0 10px, 10px -10px, -10px 0px',
+    backgroundColor: '#1e293b',
+  },
+  dark: { backgroundColor: '#090d16' },
+  light: { backgroundColor: '#e2e8f0' },
+  concrete: {
+    backgroundImage:
+      'radial-gradient(circle at 20% 25%, rgba(255,255,255,0.06), transparent 45%), radial-gradient(circle at 80% 75%, rgba(0,0,0,0.28), transparent 55%), repeating-linear-gradient(0deg, rgba(255,255,255,0.02) 0px, rgba(255,255,255,0.02) 2px, transparent 2px, transparent 6px)',
+    backgroundColor: '#52525b',
+  },
+};
+
+export function VtfEditorWindow({ onDirtyChange }: VtfEditorWindowProps) {
+  const [fileName, setFileName] = useState('meu_spray');
+  const [version, setVersion] = useState<VtfVersionString>('7.2');
+  const [width, setWidth] = useState(512);
+  const [height, setHeight] = useState(512);
+  const [format, setFormat] = useState<VtfImageFormat>(VtfImageFormat.DXT5);
+  const [flags, setFlags] = useState<number>(VTF_DEFAULT_SPRAY_FLAGS);
+  const [fitMode, setFitMode] = useState<VtfFitMode>('contain');
+  const [bgFill, setBgFill] = useState<string>('transparent');
+  const [generateMipmaps, setGenerateMipmaps] = useState(true);
+  const [mipmapFilter, setMipmapFilter] = useState<MipmapFilterMode>('box');
+  const [includeLowRes, setIncludeLowRes] = useState(true);
+  const [firstFrame, setFirstFrame] = useState(0);
+  const [bumpmapScale, setBumpmapScale] = useState(1.0);
+  const [reflectivity, setReflectivity] = useState<[number, number, number]>([0.55, 0.34, 0.16]);
+  const [loadedResources, setLoadedResources] = useState<VtfResourceEntry[]>([]);
+
+  const [frames, setFrames] = useState<VtfFrameItem[]>(() => [makeInitialFrame(512, 512)]);
+  const [activeFrameIdx, setActiveFrameIdx] = useState(0);
+  const [activeMipLevel, setActiveMipLevel] = useState(0);
+  const [frameDurationMs, setFrameDurationMs] = useState(200);
+  const [isPlaying, setIsPlaying] = useState(false);
+
+  const [undoStack, setUndoStack] = useState<VtfFrameItem[][]>([]);
+  const [redoStack, setRedoStack] = useState<VtfFrameItem[][]>([]);
+  const [dirty, setDirty] = useState(false);
+
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('format');
+  const [previewBg, setPreviewBg] = useState<PreviewBgMode>('checker');
+  const [channelView, setChannelView] = useState<ChannelViewMode>('rgba');
+  const [verifyPreview, setVerifyPreview] = useState(false);
+  const [zoom, setZoom] = useState(1);
+  const [showGrid, setShowGrid] = useState(false);
+  const [isDraggingOver, setIsDraggingOver] = useState(false);
+  const [busyMessage, setBusyMessage] = useState<string | null>(null);
+  const [status, setStatus] = useState<StatusBanner | null>({
+    tone: 'info',
+    text: 'Baseado no VTF-Editor (Mishcatt): arraste imagens, GIFs, vídeos ou um .vtf. Use a aba TF2/Check para validar antes de abrir no Hammer.',
+  });
+
+  // Adjustments state
+  const [adjustments, setAdjustments] = useState<VtfImageAdjustments>({ ...DEFAULT_VTF_ADJUSTMENTS });
+  const [normalStrength, setNormalStrength] = useState(2.5);
+
+  // VMT Generator state
+  const [vmtShader, setVmtShader] = useState<VmtShaderKind>('UnlitGeneric');
+  const [vmtFolder, setVmtFolder] = useState('');
+  const [vmtPath, setVmtPath] = useState('meu_spray');
+  const [vmtTranslucent, setVmtTranslucent] = useState(true);
+  const [vmtAlphaTest, setVmtAlphaTest] = useState(false);
+  const [vmtNoCull, setVmtNoCull] = useState(true);
+  const [vmtNoDecal, setVmtNoDecal] = useState(false);
+  const [vmtIgnoreZ, setVmtIgnoreZ] = useState(false);
+  const [vmtAdditive, setVmtAdditive] = useState(false);
+  const [vmtAnimatedProxy, setVmtAnimatedProxy] = useState(true);
+  const [vmtSurfaceProp, setVmtSurfaceProp] = useState('');
+  const [vmtCopied, setVmtCopied] = useState(false);
+
+  const openVtfInputRef = useRef<HTMLInputElement | null>(null);
+  const addImagesInputRef = useRef<HTMLInputElement | null>(null);
+  const mipOverrideInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingMipLevelRef = useRef<number>(0);
+  const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
+
+  const safeFrameIdx = Math.min(activeFrameIdx, Math.max(0, frames.length - 1));
+  const activeFrame = frames[safeFrameIdx] ?? frames[0];
+
+  const maxMipCount = useMemo(
+    () => (generateMipmaps && (flags & VTF_FLAGS.NOMIP) === 0 ? computeMipmapCount(width, height) : 1),
+    [generateMipmaps, flags, width, height]
+  );
+
+  const safeMipLevel = Math.min(activeMipLevel, Math.max(0, maxMipCount - 1));
+
+  // Push history before mutating frames
+  const pushUndo = useCallback((snapshot: VtfFrameItem[]) => {
+    setUndoStack((prev) => [...prev.slice(-(MAX_HISTORY - 1)), cloneFrames(snapshot)]);
+    setRedoStack([]);
+    setDirty(true);
+  }, []);
+
+  const handleUndo = useCallback(() => {
+    setUndoStack((prev) => {
+      if (prev.length === 0) return prev;
+      const last = prev[prev.length - 1];
+      setRedoStack((r) => [...r.slice(-(MAX_HISTORY - 1)), cloneFrames(frames)]);
+      setFrames(last);
+      setActiveFrameIdx((idx) => Math.min(idx, Math.max(0, last.length - 1)));
+      setStatus({ tone: 'info', text: 'Ação desfeita.' });
+      return prev.slice(0, -1);
+    });
+  }, [frames]);
+
+  const handleRedo = useCallback(() => {
+    setRedoStack((prev) => {
+      if (prev.length === 0) return prev;
+      const next = prev[prev.length - 1];
+      setUndoStack((u) => [...u.slice(-(MAX_HISTORY - 1)), cloneFrames(frames)]);
+      setFrames(next);
+      setActiveFrameIdx((idx) => Math.min(idx, Math.max(0, next.length - 1)));
+      setStatus({ tone: 'info', text: 'Ação refeita.' });
+      return prev.slice(0, -1);
+    });
+  }, [frames]);
+
+  // Keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) {
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        handleUndo();
+      } else if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'y' || (e.key.toLowerCase() === 'z' && e.shiftKey))) {
+        e.preventDefault();
+        handleRedo();
+      } else if (e.key === ' ' && frames.length > 1) {
+        e.preventDefault();
+        setIsPlaying((p) => !p);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleUndo, handleRedo, frames.length]);
+
+  // Animation playback timer
+  useEffect(() => {
+    if (!isPlaying || frames.length <= 1) return;
+    const timer = window.setInterval(() => {
+      setActiveFrameIdx((idx) => (idx + 1) % frames.length);
+    }, Math.max(40, Math.min(2000, frameDurationMs)));
+    return () => window.clearInterval(timer);
+  }, [isPlaying, frames.length, frameDurationMs]);
+
+  // Compute mip chain for active frame
+  const activeMipChain = useMemo(() => {
+    if (!activeFrame) return [];
+    return generateMipmapChain(
+      activeFrame.rgba,
+      width,
+      height,
+      maxMipCount,
+      mipmapFilter,
+      activeFrame.mipOverrides
+    );
+  }, [activeFrame, width, height, maxMipCount, mipmapFilter]);
+
+  // Live alpha stats of the active frame
+  const activeAlphaStats = useMemo(
+    () => analyzeRgbaAlpha(activeFrame?.rgba ?? new Uint8ClampedArray(0)),
+    [activeFrame]
+  );
+
+  // Real-time binary round-trip verification when "Prévia VTF Real" or Diagnose tab is active
+  const verifiedRoundTrip = useMemo(() => {
+    if ((!verifyPreview && inspectorTab !== 'diagnose') || !activeFrame) return null;
+    try {
+      const bytes = encodeVtf({
+        version,
+        width,
+        height,
+        format,
+        flags,
+        frames: [{ rgba: activeFrame.rgba, mipOverrides: activeFrame.mipOverrides }],
+        firstFrame: 0,
+        reflectivity,
+        bumpmapScale,
+        generateMipmaps,
+        mipmapFilter,
+        includeLowRes,
+        maxMipmapCount: maxMipCount,
+      });
+      const decoded = decodeVtf(bytes);
+      const headerHex = Array.from(bytes.slice(0, Math.min(80, decoded.header.headerSize)))
+        .map((b) => b.toString(16).toUpperCase().padStart(2, '0'))
+        .join(' ');
+      return { ok: true as const, bytes, decoded, headerHex, error: null };
+    } catch (err) {
+      return {
+        ok: false as const,
+        bytes: null,
+        decoded: null,
+        headerHex: '',
+        error: err instanceof Error ? err.message : 'Falha na verificação binária.',
+      };
+    }
+  }, [
+    verifyPreview,
+    inspectorTab,
+    activeFrame,
+    version,
+    width,
+    height,
+    format,
+    flags,
+    reflectivity,
+    bumpmapScale,
+    generateMipmaps,
+    mipmapFilter,
+    includeLowRes,
+    maxMipCount,
+  ]);
+
+  // Draw active mip level (or decoded VTF bytes) + optional channel filter onto main preview canvas
+  useEffect(() => {
+    const canvas = previewCanvasRef.current;
+    if (!canvas || activeMipChain.length === 0) return;
+    const mipDim = computeMipmapSize(width, height, safeMipLevel);
+    const decodedMip =
+      verifyPreview && verifiedRoundTrip?.ok
+        ? verifiedRoundTrip.decoded.mips[safeMipLevel]?.frames[0]
+        : null;
+    const baseData = decodedMip ?? activeMipChain[safeMipLevel] ?? activeMipChain[0];
+
+    let displayData = baseData;
+    if (channelView !== 'rgba') {
+      const filtered = new Uint8ClampedArray(baseData.length);
+      for (let i = 0; i < baseData.length; i += 4) {
+        if (channelView === 'r') {
+          filtered[i] = baseData[i];
+          filtered[i + 1] = 0;
+          filtered[i + 2] = 0;
+          filtered[i + 3] = 255;
+        } else if (channelView === 'g') {
+          filtered[i] = 0;
+          filtered[i + 1] = baseData[i + 1];
+          filtered[i + 2] = 0;
+          filtered[i + 3] = 255;
+        } else if (channelView === 'b') {
+          filtered[i] = 0;
+          filtered[i + 1] = 0;
+          filtered[i + 2] = baseData[i + 2];
+          filtered[i + 3] = 255;
+        } else {
+          const a = baseData[i + 3];
+          filtered[i] = a;
+          filtered[i + 1] = a;
+          filtered[i + 2] = a;
+          filtered[i + 3] = 255;
+        }
+      }
+      displayData = filtered;
+    }
+
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, width, height);
+    const srcCanvas = rgbaToCanvas(displayData, mipDim.width, mipDim.height);
+    const isPoint = (flags & VTF_FLAGS.POINTSAMPLE) !== 0 || mipmapFilter === 'nearest';
+    ctx.imageSmoothingEnabled = !isPoint;
+    ctx.drawImage(srcCanvas, 0, 0, width, height);
+  }, [activeMipChain, width, height, safeMipLevel, flags, mipmapFilter, channelView, verifyPreview, verifiedRoundTrip]);
+
+  // Thumbnails for frame strip
+  const frameThumbUrls = useMemo(() => {
+    return frames.map((f) => {
+      const thumbW = 64;
+      const thumbH = Math.max(16, Math.round((height / Math.max(1, width)) * 64));
+      const resized = resizeRgbaViaCanvas(f.rgba, width, height, thumbW, thumbH, 'contain');
+      return rgbaToDataUrl(resized, thumbW, thumbH);
+    });
+  }, [frames, width, height]);
+
+  // Thumbnails for mipmaps inspector
+  const mipThumbUrls = useMemo(() => {
+    if (inspectorTab !== 'mipmaps') return [];
+    return activeMipChain.map((data, lvl) => {
+      const dim = computeMipmapSize(width, height, lvl);
+      const previewDim = Math.min(48, Math.max(16, dim.width));
+      const previewH = Math.min(48, Math.max(16, dim.height));
+      const scaled = resizeRgbaViaCanvas(data, dim.width, dim.height, previewDim, previewH, 'stretch');
+      return rgbaToDataUrl(scaled, previewDim, previewH);
+    });
+  }, [inspectorTab, activeMipChain, width, height]);
+
+  // Estimated final VTF file size
+  const estimatedBytes = useMemo(
+    () =>
+      estimateVtfFileSize({
+        width,
+        height,
+        format,
+        frames: frames.length,
+        mipmapCount: maxMipCount,
+        version,
+        includeLowRes,
+      }),
+    [width, height, format, frames.length, maxMipCount, version, includeLowRes]
+  );
+
+  const animatedFps = useMemo(
+    () => Math.max(1, Math.min(60, Math.round(1000 / Math.max(40, frameDurationMs)))),
+    [frameDurationMs]
+  );
+
+  const vmtPreview = useMemo(
+    () =>
+      generateVmtContent({
+        shader: vmtShader,
+        texturePath: vmtPath,
+        translucent: vmtTranslucent,
+        alphaTest: vmtAlphaTest,
+        noCull: vmtNoCull,
+        noDecal: vmtNoDecal,
+        ignoreZ: vmtIgnoreZ,
+        additive: vmtAdditive,
+        surfaceProp: vmtSurfaceProp,
+        animatedFrameCount: vmtAnimatedProxy ? frames.length : undefined,
+        animatedFps,
+      }),
+    [
+      vmtShader,
+      vmtPath,
+      vmtTranslucent,
+      vmtAlphaTest,
+      vmtNoCull,
+      vmtNoDecal,
+      vmtIgnoreZ,
+      vmtAdditive,
+      vmtSurfaceProp,
+      vmtAnimatedProxy,
+      frames.length,
+      animatedFps,
+    ]
+  );
+
+  const diagnostics: VtfDiagnosticIssue[] = useMemo(
+    () =>
+      runVtfDiagnostics({
+        fileName,
+        width,
+        height,
+        format,
+        version,
+        flags,
+        frameCount: frames.length,
+        generateMipmaps,
+        estimatedBytes,
+        vmtShader,
+        vmtPath,
+        vmtTranslucent,
+        vmtAlphaTest,
+        includeAnimatedProxy: vmtAnimatedProxy,
+        alphaStats: activeAlphaStats,
+      }),
+    [
+      fileName,
+      width,
+      height,
+      format,
+      version,
+      flags,
+      frames.length,
+      generateMipmaps,
+      estimatedBytes,
+      vmtShader,
+      vmtPath,
+      vmtTranslucent,
+      vmtAlphaTest,
+      vmtAnimatedProxy,
+      activeAlphaStats,
+    ]
+  );
+
+  const errorCount = diagnostics.filter((d) => d.severity === 'error').length;
+  const warnCount = diagnostics.filter((d) => d.severity === 'warn').length;
+
+  // Resize all existing frames & mip overrides when dimensions change
+  const applyDimensions = useCallback(
+    (newW: number, newH: number) => {
+      if (newW === width && newH === height) return;
+      pushUndo(frames);
+      setFrames((prev) =>
+        prev.map((f) => {
+          const newRgba = resizeRgbaViaCanvas(f.rgba, width, height, newW, newH, fitMode, bgFill);
+          return { ...f, rgba: newRgba, mipOverrides: {} };
+        })
+      );
+      setWidth(newW);
+      setHeight(newH);
+      setActiveMipLevel(0);
+      setStatus({
+        tone: 'info',
+        text: `Dimensão ajustada para ${newW}×${newH} px (overrides de mipmap reiniciados).`,
+      });
+    },
+    [width, height, frames, fitMode, bgFill, pushUndo]
+  );
+
+  const applyPreset = (preset: VtfPreset) => {
+    setVersion(preset.version);
+    setFormat(preset.format);
+    setFlags(preset.flags);
+    setGenerateMipmaps(preset.generateMipmaps);
+    if (preset.width !== width || preset.height !== height) {
+      applyDimensions(preset.width, preset.height);
+    }
+    const cleanBase = fileName.trim().replace(/\.vtf$/i, '') || 'textura';
+    if (preset.id === 'normal-map' || preset.id === 'world-texture' || preset.id === 'hammer-tf2') {
+      setVmtShader('LightmappedGeneric');
+      setVmtTranslucent(false);
+      setVmtAlphaTest(false);
+      setVmtNoCull(false);
+      const nextFolder = vmtFolder === 'vgui/logos' || vmtFolder === 'custom' ? '' : vmtFolder;
+      setVmtFolder(nextFolder);
+      setVmtPath(buildVmtTexturePath(nextFolder, cleanBase));
+    } else {
+      setVmtShader('UnlitGeneric');
+      setVmtTranslucent(activeAlphaStats.mode === 'smooth');
+      setVmtAlphaTest(activeAlphaStats.mode === 'binary');
+      setVmtNoCull(true);
+      setVmtFolder('vgui/logos');
+      setVmtPath(normalizeVmtTexturePath(`vgui/logos/${cleanBase}`));
+    }
+    setStatus({ tone: 'ok', text: `Preset aplicado: ${preset.label} (v${preset.version}).` });
+  };
+
+  const handleLoadTemplate = (template: VtfTemplateId) => {
+    pushUndo(frames);
+    const rgba = createProceduralVtfTemplate(template, width, height);
+    const labels: Record<VtfTemplateId, string> = {
+      'spray-logo': 'Spray VTF',
+      'uv-grid': 'Grade UV',
+      'alpha-checker': 'Xadrez Alfa',
+      'flat-normal': 'Normal Plano',
+    };
+    const next: VtfFrameItem = {
+      id: nextFrameId(),
+      label: labels[template],
+      rgba,
+      mipOverrides: {},
+    };
+    setFrames([next]);
+    setActiveFrameIdx(0);
+    setActiveMipLevel(0);
+    setLoadedResources([]);
+    setReflectivity(computeAverageReflectivity(rgba));
+    setStatus({ tone: 'ok', text: `Modelo "${labels[template]}" gerado em ${width}×${height} px.` });
+  };
+
+  const handleOpenVtfFile = useCallback(
+    async (file: File) => {
+      setBusyMessage(`Decodificando ${file.name}…`);
+      try {
+        const buf = await file.arrayBuffer();
+        const decoded = decodeVtf(new Uint8Array(buf));
+        const h = decoded.header;
+
+        const baseName = file.name.replace(/\.vtf$/i, '') || 'textura';
+        const decodedFrames: VtfFrameItem[] = [];
+        for (let f = 0; f < h.frames; f++) {
+          const baseRgba = decoded.mips[0]?.frames[f] ?? new Uint8ClampedArray(h.width * h.height * 4);
+          decodedFrames.push({
+            id: nextFrameId(),
+            label: `Quadro ${f + 1}`,
+            rgba: new Uint8ClampedArray(baseRgba),
+            mipOverrides: {},
+          });
+        }
+
+        // Preserve loaded mip levels >= 1 as overrides if they exist (e.g. fading sprays!)
+        for (let lvl = 1; lvl < decoded.mips.length; lvl++) {
+          const mip = decoded.mips[lvl];
+          if (!mip) continue;
+          for (let f = 0; f < decodedFrames.length; f++) {
+            if (mip.frames[f]) {
+              decodedFrames[f].mipOverrides[lvl] = new Uint8ClampedArray(mip.frames[f]);
+            }
+          }
+        }
+
+        const safeVersion = (['7.1', '7.2', '7.3', '7.4', '7.5'].includes(h.versionString)
+          ? h.versionString
+          : '7.2') as VtfVersionString;
+
+        setFileName(baseName);
+        setVmtPath(buildVmtTexturePath(vmtFolder, baseName));
+        setVersion(safeVersion);
+        setWidth(h.width);
+        setHeight(h.height);
+        const isWritableFormat = VTF_FORMAT_MAP.has(h.highResFormat);
+        const editorFormat = isWritableFormat ? h.highResFormat : VtfImageFormat.RGBA8888;
+        setFormat(editorFormat);
+        setFlags(h.flags);
+        setFirstFrame(h.firstFrame);
+        setBumpmapScale(Number.isFinite(h.bumpmapScale) ? Number(h.bumpmapScale.toFixed(2)) : 1.0);
+        setReflectivity([
+          Number(h.reflectivity[0].toFixed(4)),
+          Number(h.reflectivity[1].toFixed(4)),
+          Number(h.reflectivity[2].toFixed(4)),
+        ]);
+        setGenerateMipmaps(h.mipmapCount > 1 && (h.flags & VTF_FLAGS.NOMIP) === 0);
+        setIncludeLowRes(h.lowResFormat !== VtfImageFormat.NONE && h.lowResWidth > 0);
+        setLoadedResources(h.resources);
+        setFrames(decodedFrames);
+        setActiveFrameIdx(0);
+        setActiveMipLevel(0);
+        setUndoStack([]);
+        setRedoStack([]);
+        setDirty(false);
+        setIsPlaying(decodedFrames.length > 1);
+
+        const formatName = getVtfFormatLabel(h.highResFormat);
+        const formatNote = isWritableFormat
+          ? ''
+          : ' — convertido para RGBA8888 ao salvar';
+        const warnText = decoded.warnings.length > 0 ? ` (${decoded.warnings[0]})` : '';
+        setStatus({
+          tone: decoded.warnings.length > 0 || !isWritableFormat ? 'warn' : 'ok',
+          text: `VTF v${h.versionString} aberto: ${h.width}×${h.height}, ${formatName}${formatNote}, ${h.frames} quadro(s), ${h.mipmapCount} mipmap(s).${warnText}`,
+        });
+      } catch (err) {
+        setStatus({
+          tone: 'error',
+          text: err instanceof Error ? err.message : 'Falha ao abrir o arquivo VTF.',
+        });
+      } finally {
+        setBusyMessage(null);
+      }
+    },
+    [vmtFolder]
+  );
+
+  const handleImportMediaFiles = useCallback(
+    async (fileList: FileList | File[], replaceAll = false) => {
+      const files = Array.from(fileList);
+      if (files.length === 0) return;
+
+      const vtfFile = files.find((f) => /\.vtf$/i.test(f.name));
+      if (vtfFile && files.length === 1) {
+        await handleOpenVtfFile(vtfFile);
+        return;
+      }
+
+      setBusyMessage(`Processando ${files.length} arquivo(s)…`);
+      try {
+        const imported: VtfFrameItem[] = [];
+        let suggestedDur: number | null = null;
+
+        for (const file of files) {
+          if (/\.vtf$/i.test(file.name)) {
+            const buf = await file.arrayBuffer();
+            const decoded = decodeVtf(new Uint8Array(buf));
+            for (let f = 0; f < decoded.header.frames; f++) {
+              const raw = decoded.mips[0]?.frames[f];
+              if (!raw) continue;
+              const resized = resizeRgbaViaCanvas(
+                raw,
+                decoded.header.width,
+                decoded.header.height,
+                width,
+                height,
+                fitMode,
+                bgFill
+              );
+              imported.push({
+                id: nextFrameId(),
+                label: `${file.name} #${f + 1}`,
+                rgba: resized,
+                mipOverrides: {},
+              });
+            }
+          } else if (/^video\//i.test(file.type) || /\.(mp4|webm|mov)$/i.test(file.name)) {
+            const videoFrames = await extractVideoFrames(file, width, height, fitMode, bgFill, 12);
+            videoFrames.forEach((vf, idx) => {
+              imported.push({
+                id: nextFrameId(),
+                label: `${file.name.replace(/\.[^.]+$/, '')} #${idx + 1}`,
+                rgba: vf.rgba,
+                mipOverrides: {},
+              });
+            });
+            if (videoFrames[0]) suggestedDur = videoFrames[0].durationMs;
+          } else if (/image\/gif/i.test(file.type) || /\.gif$/i.test(file.name)) {
+            const gifFrames = await extractAnimatedGifFrames(file, width, height, fitMode, bgFill, 32);
+            gifFrames.forEach((gf, idx) => {
+              imported.push({
+                id: nextFrameId(),
+                label: gifFrames.length > 1 ? `GIF #${idx + 1}` : file.name.replace(/\.[^.]+$/, ''),
+                rgba: gf.rgba,
+                mipOverrides: {},
+              });
+            });
+            if (gifFrames.length > 1) suggestedDur = gifFrames[0].durationMs;
+          } else {
+            const img = await loadImageBlobToRgba(file, width, height, fitMode, bgFill);
+            imported.push({
+              id: nextFrameId(),
+              label: file.name.replace(/\.[^.]+$/, '').slice(0, 24) || 'Quadro',
+              rgba: img.rgba,
+              mipOverrides: {},
+            });
+          }
+        }
+
+        if (imported.length === 0) {
+          setStatus({ tone: 'warn', text: 'Nenhum quadro válido encontrado nos arquivos selecionados.' });
+          return;
+        }
+
+        pushUndo(frames);
+        let alphaNote = '';
+        if (replaceAll) {
+          const baseName = files[0].name.replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9_\-]/g, '_') || 'meu_spray';
+          setFileName(baseName);
+          setVmtPath(buildVmtTexturePath(vmtFolder, baseName));
+          setFrames(imported);
+          setActiveFrameIdx(0);
+          setActiveMipLevel(0);
+          setFirstFrame(0);
+          setLoadedResources([]);
+          setReflectivity(computeAverageReflectivity(imported[0].rgba));
+
+          // Smart alpha auto-configuration to prevent blank/translucent glitches in Hammer
+          const alphaInfo = analyzeRgbaAlpha(imported[0].rgba);
+          if (alphaInfo.mode === 'opaque') {
+            setVmtTranslucent(false);
+            setVmtAlphaTest(false);
+            setFormat(VtfImageFormat.DXT1);
+            setFlags((prev) => prev & ~(VTF_FLAGS.EIGHTBITALPHA | VTF_FLAGS.ONEBITALPHA));
+            alphaNote = ' Imagem opaca detectada: DXT1 + $translucent desativado.';
+          } else if (alphaInfo.mode === 'binary') {
+            setVmtTranslucent(false);
+            setVmtAlphaTest(true);
+            setFormat(VtfImageFormat.DXT1_ONEBITALPHA);
+            setFlags((prev) => (prev & ~VTF_FLAGS.EIGHTBITALPHA) | VTF_FLAGS.ONEBITALPHA);
+            alphaNote = ' Alfa recortado (1-bit) detectado: DXT1α + $alphatest ativado.';
+          } else {
+            setVmtTranslucent(true);
+            setVmtAlphaTest(false);
+            setFormat(VtfImageFormat.DXT5);
+            setFlags((prev) => (prev & ~VTF_FLAGS.ONEBITALPHA) | VTF_FLAGS.EIGHTBITALPHA);
+            alphaNote = ' Transparência suave detectada: DXT5 + $translucent ativado.';
+          }
+        } else {
+          setFrames((prev) => [...prev, ...imported]);
+          setActiveFrameIdx(frames.length);
+        }
+
+        if (suggestedDur !== null) setFrameDurationMs(suggestedDur);
+        if (imported.length > 1) {
+          setIsPlaying(true);
+          setVmtAnimatedProxy(true);
+        }
+
+        setStatus({
+          tone: 'ok',
+          text: `${imported.length} quadro(s) importado(s) para ${width}×${height} px.${alphaNote}`,
+        });
+      } catch (err) {
+        setStatus({
+          tone: 'error',
+          text: err instanceof Error ? err.message : 'Erro ao importar arquivo de mídia.',
+        });
+      } finally {
+        setBusyMessage(null);
+      }
+    },
+    [width, height, fitMode, bgFill, frames, vmtFolder, handleOpenVtfFile, pushUndo]
+  );
+
+  const handleSetMipOverride = async (file: File, level: number) => {
+    const dim = computeMipmapSize(width, height, level);
+    setBusyMessage(`Aplicando imagem ao mipmap nível ${level} (${dim.width}×${dim.height})…`);
+    try {
+      const loaded = await loadImageBlobToRgba(file, dim.width, dim.height, fitMode, bgFill);
+      pushUndo(frames);
+      setFrames((prev) =>
+        prev.map((f, idx) => {
+          if (idx !== safeFrameIdx) return f;
+          if (level === 0) {
+            return { ...f, rgba: loaded.rgba };
+          }
+          return {
+            ...f,
+            mipOverrides: {
+              ...f.mipOverrides,
+              [level]: loaded.rgba,
+            },
+          };
+        })
+      );
+      setActiveMipLevel(level);
+      setStatus({
+        tone: 'ok',
+        text: `Mipmap nível ${level} (${dim.width}×${dim.height}) substituído — fading spray ativo!`,
+      });
+    } catch (err) {
+      setStatus({
+        tone: 'error',
+        text: err instanceof Error ? err.message : 'Erro ao substituir mipmap.',
+      });
+    } finally {
+      setBusyMessage(null);
+    }
+  };
+
+  const clearMipOverride = (level: number) => {
+    pushUndo(frames);
+    setFrames((prev) =>
+      prev.map((f, idx) => {
+        if (idx !== safeFrameIdx) return f;
+        const copy = { ...f.mipOverrides };
+        delete copy[level];
+        return { ...f, mipOverrides: copy };
+      })
+    );
+    setStatus({ tone: 'info', text: `Mipmap nível ${level} restaurado para geração automática.` });
+  };
+
+  const handleApplyAdjustments = (allFrames: boolean) => {
+    pushUndo(frames);
+    setFrames((prev) =>
+      prev.map((f, idx) => {
+        if (!allFrames && idx !== safeFrameIdx) return f;
+        return {
+          ...f,
+          rgba: applyImageAdjustments(f.rgba, width, height, adjustments),
+        };
+      })
+    );
+    setAdjustments({ ...DEFAULT_VTF_ADJUSTMENTS });
+    setStatus({
+      tone: 'ok',
+      text: allFrames
+        ? 'Ajustes aplicados a todos os quadros.'
+        : `Ajustes aplicados ao quadro ${safeFrameIdx + 1}.`,
+    });
+  };
+
+  const handleGenerateNormalMap = () => {
+    pushUndo(frames);
+    setFrames((prev) =>
+      prev.map((f, idx) =>
+        idx === safeFrameIdx
+          ? { ...f, rgba: generateNormalMapFromRgba(f.rgba, width, height, normalStrength) }
+          : f
+      )
+    );
+    setFlags((f) => f | VTF_FLAGS.NORMAL);
+    setStatus({ tone: 'ok', text: `Normal map (Sobel ${normalStrength.toFixed(1)}×) gerado no quadro atual.` });
+  };
+
+  const handleExportVtf = () => {
+    setBusyMessage('Codificando arquivo .vtf…');
+    // Allow spinner paint before synchronous DXT compression on large textures
+    window.setTimeout(() => {
+      try {
+        const bytes = encodeVtf({
+          version,
+          width,
+          height,
+          format,
+          flags,
+          frames: frames.map((f) => ({ rgba: f.rgba, mipOverrides: f.mipOverrides })),
+          firstFrame,
+          reflectivity,
+          bumpmapScale,
+          generateMipmaps,
+          mipmapFilter,
+          includeLowRes,
+          maxMipmapCount: maxMipCount,
+        });
+        // Auto-verificação de integridade antes de baixar para evitar VTF corrompido
+        const verified = decodeVtf(bytes);
+        if (verified.header.width !== width || verified.header.height !== height) {
+          throw new Error('Falha na verificação de integridade do cabeçalho VTF gerado.');
+        }
+        const cleanName = fileName.trim().replace(/[^a-zA-Z0-9_\-.]/g, '_') || 'textura';
+        const finalName = cleanName.toLowerCase().endsWith('.vtf') ? cleanName : `${cleanName}.vtf`;
+        triggerBlobDownload(new Blob([bytes.slice()], { type: 'application/octet-stream' }), finalName);
+        setDirty(false);
+        setStatus({
+          tone: 'ok',
+          text: `Exportado ${finalName} (${formatVtfBytes(bytes.byteLength)}, VTF v${version}, ${frames.length} quadro(s), verificado).`,
+        });
+      } catch (err) {
+        setStatus({
+          tone: 'error',
+          text: err instanceof Error ? err.message : 'Erro ao codificar o arquivo .vtf.',
+        });
+      } finally {
+        setBusyMessage(null);
+      }
+    }, 16);
+  };
+
+  const handleExportPng = () => {
+    if (!activeFrame) return;
+    const dim = computeMipmapSize(width, height, safeMipLevel);
+    const data = activeMipChain[safeMipLevel] ?? activeFrame.rgba;
+    const canvas = rgbaToCanvas(data, dim.width, dim.height);
+    canvas.toBlob((blob) => {
+      if (!blob) return;
+      triggerBlobDownload(blob, `${fileName}_f${safeFrameIdx + 1}_m${safeMipLevel}.png`);
+      setStatus({ tone: 'ok', text: 'Quadro exportado em PNG.' });
+    }, 'image/png');
+  };
+
+  const handleExportSpriteSheet = () => {
+    if (frames.length === 0) return;
+    const cols = Math.ceil(Math.sqrt(frames.length));
+    const rows = Math.ceil(frames.length / cols);
+    const sheet = document.createElement('canvas');
+    sheet.width = cols * width;
+    sheet.height = rows * height;
+    const ctx = sheet.getContext('2d');
+    if (!ctx) return;
+    frames.forEach((f, idx) => {
+      const col = idx % cols;
+      const row = Math.floor(idx / cols);
+      ctx.drawImage(rgbaToCanvas(f.rgba, width, height), col * width, row * height);
+    });
+    sheet.toBlob((blob) => {
+      if (!blob) return;
+      triggerBlobDownload(blob, `${fileName}_spritesheet.png`);
+      setStatus({ tone: 'ok', text: `Sprite sheet (${cols}×${rows}) exportada em PNG.` });
+    }, 'image/png');
+  };
+
+  const handleAutoFixForTf2 = () => {
+    const cleanBase = fileName.trim().replace(/\.vtf$/i, '').replace(/[^a-zA-Z0-9_\-]/g, '_') || 'textura';
+    const rawFolder = vmtFolder.trim().replace(/\\/g, '/').replace(/^\.\/+/, '');
+    const cleanFolder = rawFolder.toLowerCase() === 'custom' ? '' : normalizeVmtTexturePath(rawFolder, '');
+    const syncedPath = buildVmtTexturePath(cleanFolder, cleanBase);
+    setFileName(cleanBase);
+    setVmtFolder(cleanFolder);
+    setVmtPath(syncedPath);
+    setVersion('7.2');
+    setGenerateMipmaps(true);
+    setIncludeLowRes(true);
+    if (activeAlphaStats.mode === 'opaque') {
+      setFormat(VtfImageFormat.DXT1);
+      setFlags((prev) => prev & ~(VTF_FLAGS.NOMIP | VTF_FLAGS.EIGHTBITALPHA | VTF_FLAGS.ONEBITALPHA));
+      setVmtTranslucent(false);
+      setVmtAlphaTest(false);
+    } else if (activeAlphaStats.mode === 'binary') {
+      setFormat(VtfImageFormat.DXT1_ONEBITALPHA);
+      setFlags((prev) => (prev & ~(VTF_FLAGS.NOMIP | VTF_FLAGS.EIGHTBITALPHA)) | VTF_FLAGS.ONEBITALPHA);
+      setVmtTranslucent(false);
+      setVmtAlphaTest(true);
+    } else {
+      setFormat(VtfImageFormat.DXT5);
+      setFlags((prev) => (prev & ~(VTF_FLAGS.NOMIP | VTF_FLAGS.ONEBITALPHA)) | VTF_FLAGS.EIGHTBITALPHA);
+      setVmtTranslucent(true);
+      setVmtAlphaTest(false);
+    }
+    if (frames.length > 1) setVmtAnimatedProxy(true);
+    setDirty(true);
+    setStatus({
+      tone: 'ok',
+      text: `Auto-correção TF2 aplicada: v7.2, caminho "${syncedPath}" e flags/alfa sincronizados.`,
+    });
+  };
+
+  const handleExportZipBundle = () => {
+    setBusyMessage('Empacotando .VTF + .VMT em .ZIP…');
+    window.setTimeout(() => {
+      try {
+        const cleanBase =
+          fileName.trim().replace(/\.vtf$/i, '').replace(/[^a-zA-Z0-9_\-]/g, '_') || 'textura';
+        const cleanFolder = normalizeVmtTexturePath(vmtFolder, '');
+        const syncedPath = buildVmtTexturePath(cleanFolder, cleanBase);
+        const vtfBytes = encodeVtf({
+          version,
+          width,
+          height,
+          format,
+          flags,
+          frames: frames.map((f) => ({ rgba: f.rgba, mipOverrides: f.mipOverrides })),
+          firstFrame,
+          reflectivity,
+          bumpmapScale,
+          generateMipmaps,
+          mipmapFilter,
+          includeLowRes,
+          maxMipmapCount: maxMipCount,
+        });
+        const verified = decodeVtf(vtfBytes);
+        if (verified.header.width !== width || verified.header.height !== height) {
+          throw new Error('Falha na verificação binária do .VTF gerado.');
+        }
+        const vmtText = generateVmtContent({
+          shader: vmtShader,
+          texturePath: syncedPath,
+          translucent: vmtTranslucent,
+          alphaTest: vmtAlphaTest,
+          noCull: vmtNoCull,
+          noDecal: vmtNoDecal,
+          ignoreZ: vmtIgnoreZ,
+          additive: vmtAdditive,
+          surfaceProp: vmtSurfaceProp,
+          animatedFrameCount: vmtAnimatedProxy ? frames.length : undefined,
+          animatedFps,
+        });
+        const readmeText =
+          `Extraia a pasta "materials/" dentro da pasta do seu jogo Source (ex.: Team Fortress 2\\tf\\):\r\n` +
+          `Funciona direto em materials/ (fora de custom/) ou dentro de qualquer addon em custom\\<nome>\\materials\\.\r\n\r\n` +
+          `Arquivos incluidos:\r\n` +
+          `- materials/${syncedPath}.vtf (${width}x${height}, VTF v${version}, ${getVtfFormatLabel(format)})\r\n` +
+          `- materials/${syncedPath}.vmt ($basetexture "${syncedPath}")\r\n\r\n` +
+          `Se voce mover os arquivos para OUTRA subpasta dentro de materials/ (ex.: materials/minha_pasta/),\r\n` +
+          `basta trocar "$basetexture" no .vmt para "minha_pasta/${cleanBase}".\r\n`;
+        const enc = new TextEncoder();
+        const zipBytes = createZipArchive([
+          { name: `materials/${syncedPath}.vtf`, data: vtfBytes },
+          { name: `materials/${syncedPath}.vmt`, data: enc.encode(vmtText) },
+          { name: `LEIA-ME.txt`, data: enc.encode(readmeText) },
+        ]);
+        triggerBlobDownload(new Blob([zipBytes.slice()], { type: 'application/zip' }), `${cleanBase}_tf2.zip`);
+        setVmtPath(syncedPath);
+        setDirty(false);
+        setStatus({
+          tone: 'ok',
+          text: `Pacote ${cleanBase}_tf2.zip baixado (materials/${syncedPath}.vtf + .vmt prontos fora de custom/)!`,
+        });
+      } catch (err) {
+        setStatus({
+          tone: 'error',
+          text: err instanceof Error ? err.message : 'Erro ao gerar pacote ZIP TF2.',
+        });
+      } finally {
+        setBusyMessage(null);
+      }
+    }, 16);
+  };
+
+  const handleDownloadVmt = () => {
+    const cleanName = fileName.trim().replace(/\.vtf$/i, '') || 'meu_spray';
+    triggerBlobDownload(new Blob([vmtPreview], { type: 'text/plain;charset=utf-8' }), `${cleanName}.vmt`);
+    setStatus({ tone: 'ok', text: `Arquivo ${cleanName}.vmt baixado ($basetexture "${normalizeVmtTexturePath(vmtPath)}").` });
+  };
+
+  const handleCopyVmt = async () => {
+    try {
+      await navigator.clipboard.writeText(vmtPreview);
+      setVmtCopied(true);
+      window.setTimeout(() => setVmtCopied(false), 1800);
+    } catch {
+      setStatus({ tone: 'warn', text: 'Não foi possível copiar automaticamente.' });
+    }
+  };
+
+  const moveFrame = (index: number, delta: number) => {
+    const target = index + delta;
+    if (target < 0 || target >= frames.length) return;
+    pushUndo(frames);
+    setFrames((prev) => {
+      const next = prev.slice();
+      const [item] = next.splice(index, 1);
+      next.splice(target, 0, item);
+      return next;
+    });
+    setActiveFrameIdx(target);
+  };
+
+  const duplicateFrame = (index: number) => {
+    const src = frames[index];
+    if (!src) return;
+    pushUndo(frames);
+    const copy: VtfFrameItem = {
+      id: nextFrameId(),
+      label: `${src.label} (cópia)`,
+      rgba: new Uint8ClampedArray(src.rgba),
+      mipOverrides: Object.fromEntries(
+        Object.entries(src.mipOverrides).map(([k, v]) => [Number(k), new Uint8ClampedArray(v)])
+      ),
+    };
+    setFrames((prev) => {
+      const next = prev.slice();
+      next.splice(index + 1, 0, copy);
+      return next;
+    });
+    setActiveFrameIdx(index + 1);
+  };
+
+  const removeFrame = (index: number) => {
+    if (frames.length <= 1) return;
+    pushUndo(frames);
+    setFrames((prev) => prev.filter((_, i) => i !== index));
+    setActiveFrameIdx((idx) => Math.max(0, Math.min(idx, frames.length - 2)));
+  };
+
+  const toggleFlag = (bit: number) => {
+    setFlags((prev) => (prev & bit ? prev & ~bit : prev | bit));
+    setDirty(true);
+  };
+
+  const overSprayLimit = estimatedBytes > TF2_SPRAY_LIMIT_BYTES;
+  const activeMipDim = computeMipmapSize(width, height, safeMipLevel);
+
+  return (
+    <div
+      className="flex h-full w-full flex-col overflow-hidden bg-slate-950 text-slate-100 select-none"
+      onDragOver={(e) => {
+        e.preventDefault();
+        setIsDraggingOver(true);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setIsDraggingOver(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setIsDraggingOver(false);
+        if (e.dataTransfer.files?.length) {
+          const shouldReplace = !dirty && frames.length === 1;
+          void handleImportMediaFiles(e.dataTransfer.files, shouldReplace);
+        }
+      }}
+    >
+      {/* Hidden file inputs */}
+      <input
+        ref={openVtfInputRef}
+        type="file"
+        accept=".vtf,image/*,video/*"
+        className="hidden"
+        onChange={(e) => {
+          const files = e.target.files;
+          if (files?.length) void handleImportMediaFiles(files, true);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={addImagesInputRef}
+        type="file"
+        accept="image/*,video/*,.vtf"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          const files = e.target.files;
+          if (files?.length) void handleImportMediaFiles(files, false);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={mipOverrideInputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) void handleSetMipOverride(file, pendingMipLevelRef.current);
+          e.target.value = '';
+        }}
+      />
+
+      {/* Top toolbar */}
+      <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-800 bg-slate-900/95 px-2.5 py-2">
+        <button
+          type="button"
+          onClick={() => openVtfInputRef.current?.click()}
+          className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-100 hover:bg-slate-700"
+          title="Abrir arquivo .vtf, imagem, GIF ou vídeo (substitui o projeto atual)"
+        >
+          <FolderOpen className="h-3.5 w-3.5 text-orange-400" />
+          Abrir
+        </button>
+
+        <button
+          type="button"
+          onClick={() => addImagesInputRef.current?.click()}
+          className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-100 hover:bg-slate-700"
+          title="Adicionar imagens, GIF animado ou vídeo como quadros de animação"
+        >
+          <Upload className="h-3.5 w-3.5 text-sky-400" />
+          + Quadro(s)
+        </button>
+
+        <div className="mx-1 h-5 w-px bg-slate-700/80" />
+
+        <input
+          type="text"
+          value={fileName}
+          onChange={(e) => {
+            const v = e.target.value;
+            setFileName(v);
+            setVmtPath(buildVmtTexturePath(vmtFolder, v.trim() || 'textura'));
+          }}
+          placeholder="nome_do_arquivo"
+          className="w-36 rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-xs font-mono text-slate-100 focus:border-orange-500 focus:outline-none"
+          title="Nome base para exportar .vtf, .vmt e .png"
+        />
+
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={handleUndo}
+            disabled={undoStack.length === 0}
+            className="rounded-md border border-slate-700 bg-slate-800 p-1.5 text-slate-200 hover:bg-slate-700 disabled:opacity-35"
+            title="Desfazer (Ctrl+Z)"
+          >
+            <Undo2 className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={handleRedo}
+            disabled={redoStack.length === 0}
+            className="rounded-md border border-slate-700 bg-slate-800 p-1.5 text-slate-200 hover:bg-slate-700 disabled:opacity-35"
+            title="Refazer (Ctrl+Y)"
+          >
+            <Redo2 className="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        <div className="ml-auto flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={handleExportPng}
+            className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+            title="Exportar quadro/mipmap visível em PNG"
+          >
+            <ImageIcon className="h-3.5 w-3.5 text-emerald-400" />
+            PNG
+          </button>
+          {frames.length > 1 && (
+            <button
+              type="button"
+              onClick={handleExportSpriteSheet}
+              className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+              title="Exportar todos os quadros em uma folha de sprites PNG"
+            >
+              <Grid3x3 className="h-3.5 w-3.5 text-cyan-400" />
+              Sheet
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleDownloadVmt}
+            className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+            title="Baixar arquivo de material .vmt"
+          >
+            <FileCode2 className="h-3.5 w-3.5 text-amber-400" />
+            .VMT
+          </button>
+          <button
+            type="button"
+            onClick={handleExportZipBundle}
+            disabled={busyMessage !== null}
+            className="inline-flex items-center gap-1 rounded-md border border-sky-600/70 bg-sky-950/70 px-2.5 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-900/70 disabled:opacity-50"
+            title="Baixar pacote ZIP com materials/<pasta>/<nome>.vtf + .vmt pronto para extrair no TF2"
+          >
+            <Archive className="h-3.5 w-3.5 text-sky-300" />
+            .ZIP TF2
+          </button>
+          <button
+            type="button"
+            onClick={handleExportVtf}
+            disabled={busyMessage !== null}
+            className="inline-flex items-center gap-1.5 rounded-md bg-orange-600 px-3 py-1.5 text-xs font-semibold text-white shadow hover:bg-orange-500 disabled:opacity-50"
+          >
+            {busyMessage ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+            Salvar .VTF
+          </button>
+        </div>
+      </div>
+
+      {/* Status bar */}
+      {status && (
+        <div
+          className={`flex items-center gap-2 border-b px-3 py-1 text-[11px] ${
+            status.tone === 'ok'
+              ? 'border-emerald-900/60 bg-emerald-950/40 text-emerald-300'
+              : status.tone === 'warn'
+              ? 'border-amber-900/60 bg-amber-950/40 text-amber-300'
+              : status.tone === 'error'
+              ? 'border-red-900/60 bg-red-950/40 text-red-300'
+              : 'border-slate-800 bg-slate-900/60 text-slate-300'
+          }`}
+        >
+          <span className="truncate">{busyMessage ?? status.text}</span>
+          <span className="ml-auto shrink-0 font-mono text-[10px] opacity-80">
+            {width}×{height} · {getVtfFormatLabel(format)} · v{version} ·{' '}
+            <span className={overSprayLimit ? 'font-bold text-amber-400' : ''}>
+              ~{formatVtfBytes(estimatedBytes)}
+            </span>
+          </span>
+        </div>
+      )}
+
+      {/* Main split body */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        {/* Left: Preview canvas + timeline strip */}
+        <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-slate-950">
+          {/* Preview controls bar */}
+          <div className="flex flex-wrap items-center gap-2 border-b border-slate-800/80 bg-slate-900/50 px-3 py-1.5 text-[11px]">
+            <div className="flex items-center gap-1 rounded border border-slate-700/80 bg-slate-950 p-0.5">
+              {(
+                [
+                  ['checker', 'Alfa'],
+                  ['dark', 'Escuro'],
+                  ['light', 'Claro'],
+                  ['concrete', 'Parede'],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setPreviewBg(id)}
+                  className={`rounded px-2 py-0.5 text-[10px] font-medium ${
+                    previewBg === id ? 'bg-orange-600 text-white' : 'text-slate-400 hover:text-slate-100'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setShowGrid((g) => !g)}
+              className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[10px] ${
+                showGrid
+                  ? 'border-sky-500 bg-sky-500/20 text-sky-300'
+                  : 'border-slate-700 bg-slate-900 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Grid3x3 className="h-3 w-3" />
+              Grade UV
+            </button>
+
+            <div className="flex items-center gap-0.5 rounded border border-slate-700/80 bg-slate-950 p-0.5">
+              {(
+                [
+                  ['rgba', 'RGBA'],
+                  ['r', 'R'],
+                  ['g', 'G'],
+                  ['b', 'B'],
+                  ['a', 'α'],
+                ] as const
+              ).map(([ch, label]) => (
+                <button
+                  key={ch}
+                  type="button"
+                  onClick={() => setChannelView(ch)}
+                  title={`Visualizar canal ${label}`}
+                  className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                    channelView === ch ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-slate-100'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setVerifyPreview((v) => !v)}
+              title="Codifica e decodifica o .VTF em memória para mostrar exatamente o resultado após compressão DXT"
+              className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-medium ${
+                verifyPreview
+                  ? 'border-emerald-500 bg-emerald-500/20 text-emerald-300'
+                  : 'border-slate-700 bg-slate-900 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Eye className="h-3 w-3" />
+              {verifyPreview ? 'VTF Real: ON' : 'Prévia VTF Real'}
+            </button>
+
+            {maxMipCount > 1 && (
+              <div className="flex items-center gap-1.5">
+                <span className="text-[10px] text-slate-400">Distância (Mip):</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={maxMipCount - 1}
+                  value={safeMipLevel}
+                  onChange={(e) => setActiveMipLevel(Number(e.target.value))}
+                  className="h-1 w-20 accent-orange-500"
+                />
+                <span className="w-20 font-mono text-[10px] text-orange-300">
+                  M{safeMipLevel} ({activeMipDim.width}×{activeMipDim.height})
+                </span>
+              </div>
+            )}
+
+            <div className="ml-auto flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setZoom((z) => Math.max(0.25, Number((z - 0.25).toFixed(2))))}
+                className="rounded border border-slate-700 bg-slate-900 p-1 text-slate-300 hover:bg-slate-800"
+                title="Reduzir zoom"
+              >
+                <ZoomOut className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setZoom(1)}
+                className="min-w-[44px] rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-center font-mono text-[10px] text-slate-200 hover:bg-slate-800"
+              >
+                {Math.round(zoom * 100)}%
+              </button>
+              <button
+                type="button"
+                onClick={() => setZoom((z) => Math.min(4, Number((z + 0.25).toFixed(2))))}
+                className="rounded border border-slate-700 bg-slate-900 p-1 text-slate-300 hover:bg-slate-800"
+                title="Ampliar zoom"
+              >
+                <ZoomIn className="h-3 w-3" />
+              </button>
+            </div>
+          </div>
+
+          {/* Interactive viewport */}
+          <div
+            className="relative flex flex-1 items-center justify-center overflow-auto p-6"
+            onWheel={(e) => {
+              if (!e.ctrlKey && !e.metaKey) return;
+              e.preventDefault();
+              setZoom((z) =>
+                Math.max(0.25, Math.min(4, Number((z + (e.deltaY < 0 ? 0.15 : -0.15)).toFixed(2))))
+              );
+            }}
+          >
+            <div
+              className="relative overflow-hidden rounded border border-slate-700 shadow-2xl"
+              style={{
+                ...PREVIEW_BG_STYLE[previewBg],
+                width: Math.max(64, Math.min(1024, Math.round(380 * (width / Math.max(width, height)) * zoom))),
+                height: Math.max(64, Math.min(1024, Math.round(380 * (height / Math.max(width, height)) * zoom))),
+              }}
+            >
+              <canvas
+                ref={previewCanvasRef}
+                className="h-full w-full object-contain"
+                style={{
+                  imageRendering:
+                    (flags & VTF_FLAGS.POINTSAMPLE) !== 0 || mipmapFilter === 'nearest'
+                      ? 'pixelated'
+                      : 'auto',
+                }}
+              />
+              {showGrid && (
+                <div
+                  className="pointer-events-none absolute inset-0"
+                  style={{
+                    backgroundImage:
+                      'linear-gradient(to right, rgba(56,189,248,0.35) 1px, transparent 1px), linear-gradient(to bottom, rgba(56,189,248,0.35) 1px, transparent 1px)',
+                    backgroundSize: '25% 25%',
+                  }}
+                />
+              )}
+              {safeMipLevel > 0 && activeFrame?.mipOverrides[safeMipLevel] && (
+                <span className="absolute left-1.5 top-1.5 rounded bg-orange-600/90 px-1.5 py-0.5 text-[9px] font-bold text-white shadow">
+                  FADE CUSTOM (M{safeMipLevel})
+                </span>
+              )}
+            </div>
+
+            {isDraggingOver && (
+              <div className="pointer-events-none absolute inset-3 flex flex-col items-center justify-center rounded-xl border-2 border-dashed border-orange-400 bg-slate-950/80 text-orange-300 backdrop-blur-sm">
+                <Upload className="mb-2 h-8 w-8" />
+                <p className="text-sm font-semibold">Solte aqui imagens, GIF, vídeo ou arquivo .VTF</p>
+                <p className="text-xs text-slate-400">Imagens adicionais viram quadros de animação</p>
+              </div>
+            )}
+          </div>
+
+          {/* Animation & Frame strip */}
+          <div className="flex flex-col border-t border-slate-800 bg-slate-900/90">
+            <div className="flex flex-wrap items-center gap-2 border-b border-slate-800/80 px-3 py-1.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setActiveFrameIdx((i) => (i - 1 + frames.length) % frames.length)}
+                disabled={frames.length <= 1}
+                className="rounded p-1 text-slate-300 hover:bg-slate-800 disabled:opacity-35"
+                title="Quadro anterior"
+              >
+                <SkipBack className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsPlaying((p) => !p)}
+                disabled={frames.length <= 1}
+                className="rounded bg-slate-800 p-1 text-orange-400 hover:bg-slate-700 disabled:opacity-35"
+                title="Reproduzir / Pausar animação (Espaço)"
+              >
+                {isPlaying ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveFrameIdx((i) => (i + 1) % frames.length)}
+                disabled={frames.length <= 1}
+                className="rounded p-1 text-slate-300 hover:bg-slate-800 disabled:opacity-35"
+                title="Próximo quadro"
+              >
+                <SkipForward className="h-3.5 w-3.5" />
+              </button>
+
+              <span className="font-mono text-[10px] text-slate-300">
+                Quadro {safeFrameIdx + 1} / {frames.length}
+              </span>
+
+              <div className="ml-2 flex items-center gap-1.5">
+                <span className="text-[10px] text-slate-400">Duração (prévia):</span>
+                <input
+                  type="number"
+                  min={40}
+                  max={2000}
+                  step={20}
+                  value={frameDurationMs}
+                  onChange={(e) => setFrameDurationMs(Math.max(40, Math.min(2000, Number(e.target.value) || 200)))}
+                  className="w-16 rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 font-mono text-[10px] text-slate-100"
+                />
+                <span className="text-[10px] text-slate-500">ms ({(1000 / Math.max(40, frameDurationMs)).toFixed(1)} fps)</span>
+              </div>
+
+              <div className="ml-auto flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => addImagesInputRef.current?.click()}
+                  className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10px] text-slate-200 hover:bg-slate-700"
+                >
+                  <Plus className="h-3 w-3" />
+                  Adicionar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => duplicateFrame(safeFrameIdx)}
+                  className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10px] text-slate-200 hover:bg-slate-700"
+                  title="Duplicar quadro selecionado"
+                >
+                  <Copy className="h-3 w-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => removeFrame(safeFrameIdx)}
+                  disabled={frames.length <= 1}
+                  className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10px] text-red-400 hover:bg-red-950/50 disabled:opacity-35"
+                  title="Remover quadro selecionado"
+                >
+                  <Trash2 className="h-3 w-3" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 overflow-x-auto px-3 py-2">
+              {frames.map((f, idx) => {
+                const selected = idx === safeFrameIdx;
+                const overrideCount = Object.keys(f.mipOverrides).length;
+                return (
+                  <div
+                    key={f.id}
+                    className={`group relative flex shrink-0 flex-col items-center rounded-md border p-1 transition ${
+                      selected
+                        ? 'border-orange-500 bg-orange-500/15'
+                        : 'border-slate-700/80 bg-slate-950 hover:border-slate-500'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setActiveFrameIdx(idx)}
+                      className="flex flex-col items-center"
+                    >
+                      <div
+                        className="flex h-12 w-12 items-center justify-center overflow-hidden rounded border border-slate-800"
+                        style={PREVIEW_BG_STYLE.checker}
+                      >
+                        <img
+                          src={frameThumbUrls[idx]}
+                          alt={f.label}
+                          className="max-h-full max-w-full object-contain"
+                        />
+                      </div>
+                      <span className="mt-1 max-w-[56px] truncate text-[9px] text-slate-300">
+                        #{idx + 1} {f.label}
+                      </span>
+                    </button>
+                    {overrideCount > 0 && (
+                      <span
+                        className="absolute right-0.5 top-0.5 rounded bg-orange-600 px-1 text-[8px] font-bold text-white"
+                        title={`${overrideCount} mipmap(s) customizado(s)`}
+                      >
+                        {overrideCount}M
+                      </span>
+                    )}
+                    {frames.length > 1 && (
+                      <div className="mt-0.5 flex items-center gap-1 opacity-0 transition group-hover:opacity-100">
+                        <button
+                          type="button"
+                          onClick={() => moveFrame(idx, -1)}
+                          disabled={idx === 0}
+                          className="rounded bg-slate-800 p-0.5 text-slate-300 hover:bg-slate-700 disabled:opacity-30"
+                        >
+                          <ArrowLeft className="h-2.5 w-2.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => moveFrame(idx, 1)}
+                          disabled={idx === frames.length - 1}
+                          className="rounded bg-slate-800 p-0.5 text-slate-300 hover:bg-slate-700 disabled:opacity-30"
+                        >
+                          <ArrowRight className="h-2.5 w-2.5" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        {/* Right: Inspector */}
+        <div className="flex w-80 shrink-0 flex-col border-l border-slate-800 bg-slate-900/95">
+          {/* Inspector Tabs */}
+          <div className="grid grid-cols-5 border-b border-slate-800 bg-slate-950/60 text-[10px]">
+            {(
+              [
+                ['format', 'Formato', Layers],
+                ['mipmaps', 'Mips', Sparkles],
+                ['flags', 'Flags', Sliders],
+                ['adjust', 'VMT', Wand2],
+                ['diagnose', 'TF2', ShieldCheck],
+              ] as const
+            ).map(([id, label, Icon]) => {
+              const badgeCount = id === 'diagnose' ? errorCount + warnCount : 0;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setInspectorTab(id)}
+                  className={`relative flex flex-col items-center gap-0.5 border-b-2 px-1 py-2 font-medium transition ${
+                    inspectorTab === id
+                      ? 'border-orange-500 bg-slate-900 text-orange-400'
+                      : 'border-transparent text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                  <span>{label}</span>
+                  {badgeCount > 0 && (
+                    <span
+                      className={`absolute right-1 top-1 flex h-3.5 min-w-[14px] items-center justify-center rounded-full px-1 text-[8px] font-bold text-white ${
+                        errorCount > 0 ? 'bg-red-600' : 'bg-amber-600'
+                      }`}
+                    >
+                      {badgeCount}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex-1 space-y-4 overflow-y-auto p-3 text-xs">
+            {/* FORMAT TAB */}
+            {inspectorTab === 'format' && (
+              <>
+                {overSprayLimit && (
+                  <div className="flex items-start gap-2 rounded-md border border-amber-700/70 bg-amber-950/50 p-2 text-[11px] text-amber-200">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                    <div>
+                      <p className="font-semibold">Acima de 512 KB (limite clássico TF2)</p>
+                      <p className="text-[10px] text-amber-300/90">
+                        Estimativa: {formatVtfBytes(estimatedBytes)}. Reduza dimensões, use DXT1 ou desative mipmaps.
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                <section className="space-y-1.5">
+                  <h3 className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                    Presets Rápidos
+                  </h3>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {VTF_PRESETS.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => applyPreset(p)}
+                        className="rounded-md border border-slate-700/80 bg-slate-950/70 p-1.5 text-left transition hover:border-orange-500/70 hover:bg-slate-800/80"
+                      >
+                        <div className="text-[10px] font-semibold text-slate-100">{p.label}</div>
+                        <div className="text-[9px] text-slate-400">{p.subtitle}</div>
+                      </button>
+                    ))}
+                  </div>
+                </section>
+
+                <section className="space-y-2 border-t border-slate-800 pt-3">
+                  <h3 className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                    Dimensões (Potência de 2)
+                  </h3>
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="space-y-1">
+                      <span className="text-[10px] text-slate-400">Largura</span>
+                      <select
+                        value={width}
+                        onChange={(e) => applyDimensions(Number(e.target.value), height)}
+                        className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100"
+                      >
+                        {VTF_POW2_SIZES.map((s) => (
+                          <option key={s} value={s}>
+                            {s} px
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-[10px] text-slate-400">Altura</span>
+                      <select
+                        value={height}
+                        onChange={(e) => applyDimensions(width, Number(e.target.value))}
+                        className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100"
+                      >
+                        {VTF_POW2_SIZES.map((s) => (
+                          <option key={s} value={s}>
+                            {s} px
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="space-y-1">
+                      <span className="text-[10px] text-slate-400">Encaixe</span>
+                      <select
+                        value={fitMode}
+                        onChange={(e) => setFitMode(e.target.value as VtfFitMode)}
+                        className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100"
+                      >
+                        <option value="contain">Centralizar</option>
+                        <option value="cover">Preencher</option>
+                        <option value="stretch">Esticar</option>
+                      </select>
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-[10px] text-slate-400">Fundo ao ajustar</span>
+                      <select
+                        value={bgFill}
+                        onChange={(e) => setBgFill(e.target.value)}
+                        className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100"
+                      >
+                        <option value="transparent">Transparente</option>
+                        <option value="#000000">Preto</option>
+                        <option value="#ffffff">Branco</option>
+                      </select>
+                    </label>
+                  </div>
+                </section>
+
+                <section className="space-y-2 border-t border-slate-800 pt-3">
+                  <h3 className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                    Formato & Versão
+                  </h3>
+                  <label className="block space-y-1">
+                    <span className="text-[10px] text-slate-400">Codificação de Pixel</span>
+                    <select
+                      value={format}
+                      onChange={(e) => {
+                        const nextFormat = Number(e.target.value) as VtfImageFormat;
+                        setFormat(nextFormat);
+                        setFlags((prev) => {
+                          if (nextFormat === VtfImageFormat.DXT1_ONEBITALPHA) {
+                            return (prev & ~VTF_FLAGS.EIGHTBITALPHA) | VTF_FLAGS.ONEBITALPHA;
+                          }
+                          const info = VTF_FORMAT_MAP.get(nextFormat);
+                          if (info?.hasAlpha) {
+                            return (prev & ~VTF_FLAGS.ONEBITALPHA) | VTF_FLAGS.EIGHTBITALPHA;
+                          }
+                          return prev & ~(VTF_FLAGS.ONEBITALPHA | VTF_FLAGS.EIGHTBITALPHA);
+                        });
+                        setDirty(true);
+                      }}
+                      className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100"
+                    >
+                      {VTF_FORMAT_LIST.map((info) => (
+                        <option key={info.id} value={info.id}>
+                          {info.name} — {info.bitsPerPixel} bpp
+                        </option>
+                      ))}
+                    </select>
+                    <p className="text-[10px] text-slate-400">
+                      {VTF_FORMAT_MAP.get(format)?.description}
+                    </p>
+                  </label>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="space-y-1">
+                      <span className="text-[10px] text-slate-400">Versão VTF</span>
+                      <select
+                        value={version}
+                        onChange={(e) => setVersion(e.target.value as VtfVersionString)}
+                        className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100"
+                      >
+                        <option value="7.1">7.1 (Legacy)</option>
+                        <option value="7.2">7.2 (TF2 / HL2 / CS:S)</option>
+                        <option value="7.3">7.3 (Resources)</option>
+                        <option value="7.4">7.4 (Orange Box)</option>
+                        <option value="7.5">7.5 (L4D2 / AS)</option>
+                      </select>
+                    </label>
+                    <label className="flex items-end gap-2 pb-1.5 text-[11px] text-slate-300">
+                      <input
+                        type="checkbox"
+                        checked={includeLowRes}
+                        onChange={(e) => setIncludeLowRes(e.target.checked)}
+                        className="accent-orange-500"
+                      />
+                      Thumbnail DXT1
+                    </label>
+                  </div>
+                </section>
+
+                <section className="space-y-1.5 border-t border-slate-800 pt-3">
+                  <h3 className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                    Templates Prontos
+                  </h3>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {(
+                      [
+                        ['spray-logo', 'Emblema Spray'],
+                        ['uv-grid', 'Grade UV'],
+                        ['alpha-checker', 'Alfa Translúcido'],
+                        ['flat-normal', 'Normal Plano'],
+                      ] as const
+                    ).map(([id, label]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => handleLoadTemplate(id)}
+                        className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-[10px] text-slate-200 hover:border-sky-500"
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              </>
+            )}
+
+            {/* MIPMAPS / FADING SPRAYS TAB */}
+            {inspectorTab === 'mipmaps' && (
+              <>
+                <div className="rounded-md border border-slate-800 bg-slate-950/70 p-2 text-[11px] text-slate-300">
+                  <p className="font-semibold text-orange-400">Sprays que mudam com a distância (Fade)</p>
+                  <p className="mt-0.5 text-[10px] text-slate-400">
+                    Como no VTF-Editor original: substitua a imagem de qualquer nível de mipmap abaixo para criar um spray que revela outra arte ao se aproximar ou afastar da parede.
+                  </p>
+                </div>
+
+                <label className="flex items-center gap-2 text-xs text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={generateMipmaps}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setGenerateMipmaps(next);
+                      setFlags((prev) => (next ? prev & ~VTF_FLAGS.NOMIP : prev | VTF_FLAGS.NOMIP));
+                      if (!next) setActiveMipLevel(0);
+                    }}
+                    className="accent-orange-500"
+                  />
+                  Gerar Mipmaps ({maxMipCount} níveis)
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="text-[10px] text-slate-400">Filtro de redução</span>
+                  <select
+                    value={mipmapFilter}
+                    onChange={(e) => setMipmapFilter(e.target.value as MipmapFilterMode)}
+                    disabled={!generateMipmaps}
+                    className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-100 disabled:opacity-40"
+                  >
+                    <option value="box">Caixa (Alfa ponderado — recomendado)</option>
+                    <option value="bilinear">Bilinear (Suave)</option>
+                    <option value="nearest">Mais próximo (Pixel art)</option>
+                  </select>
+                </label>
+
+                <div className="space-y-1.5 border-t border-slate-800 pt-2">
+                  {Array.from({ length: maxMipCount }, (_, lvl) => {
+                    const dim = computeMipmapSize(width, height, lvl);
+                    const hasOverride = Boolean(activeFrame?.mipOverrides[lvl]);
+                    const isActive = lvl === safeMipLevel;
+                    return (
+                      <div
+                        key={lvl}
+                        className={`flex items-center gap-2 rounded-md border p-1.5 ${
+                          isActive
+                            ? 'border-orange-500 bg-orange-500/10'
+                            : 'border-slate-800 bg-slate-950/70'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setActiveMipLevel(lvl)}
+                          className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded border border-slate-700"
+                          style={PREVIEW_BG_STYLE.checker}
+                        >
+                          {mipThumbUrls[lvl] && (
+                            <img
+                              src={mipThumbUrls[lvl]}
+                              alt={`Mip ${lvl}`}
+                              className="max-h-full max-w-full object-contain"
+                            />
+                          )}
+                        </button>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-mono text-[11px] font-semibold text-slate-100">
+                              M{lvl} · {dim.width}×{dim.height}
+                            </span>
+                            {hasOverride && (
+                              <span className="rounded bg-orange-600/80 px-1 text-[8px] font-bold text-white">
+                                CUSTOM
+                              </span>
+                            )}
+                          </div>
+                          <span className="text-[9px] text-slate-400">
+                            {lvl === 0 ? 'Mais perto (base)' : lvl === maxMipCount - 1 ? 'Mais longe' : 'Distância média'}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            pendingMipLevelRef.current = lvl;
+                            mipOverrideInputRef.current?.click();
+                          }}
+                          className="rounded border border-slate-700 bg-slate-800 p-1 text-sky-300 hover:bg-slate-700"
+                          title="Substituir imagem deste nível"
+                        >
+                          <Upload className="h-3 w-3" />
+                        </button>
+                        {hasOverride && (
+                          <button
+                            type="button"
+                            onClick={() => clearMipOverride(lvl)}
+                            className="rounded border border-slate-700 bg-slate-800 p-1 text-slate-400 hover:text-red-400"
+                            title="Restaurar geração automática"
+                          >
+                            <RefreshCw className="h-3 w-3" />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+
+            {/* FLAGS & METADATA TAB */}
+            {inspectorTab === 'flags' && (
+              <>
+                <div className="flex items-center justify-between">
+                  <span className="font-mono text-[10px] text-slate-400">
+                    Bitmask: <strong className="text-orange-400">0x{(flags >>> 0).toString(16).toUpperCase().padStart(8, '0')}</strong>
+                  </span>
+                  <div className="flex gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setFlags(VTF_DEFAULT_SPRAY_FLAGS)}
+                      className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-[9px] text-slate-300 hover:border-orange-500"
+                    >
+                      Spray
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFlags(0)}
+                      className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-[9px] text-slate-300 hover:border-red-500"
+                    >
+                      Limpar
+                    </button>
+                  </div>
+                </div>
+
+                <div className="max-h-60 space-y-1 overflow-y-auto pr-1">
+                  {VTF_FLAG_LIST.map((meta) => {
+                    const checked = (flags & meta.bit) !== 0;
+                    return (
+                      <label
+                        key={meta.name}
+                        className={`flex cursor-pointer items-start gap-2 rounded border px-2 py-1 text-[10px] transition ${
+                          checked
+                            ? 'border-orange-600/70 bg-orange-950/30 text-orange-100'
+                            : 'border-slate-800 bg-slate-950/50 text-slate-300 hover:border-slate-700'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleFlag(meta.bit)}
+                          className="mt-0.5 accent-orange-500"
+                        />
+                        <div className="min-w-0">
+                          <div className="font-semibold">{meta.label}</div>
+                          <div className="text-[9px] text-slate-400">{meta.description}</div>
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+
+                <section className="space-y-2 border-t border-slate-800 pt-3">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                      Refletividade (VRAD)
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (activeFrame) setReflectivity(computeAverageReflectivity(activeFrame.rgba));
+                      }}
+                      className="text-[10px] text-sky-400 hover:underline"
+                    >
+                      Recalcular
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {(['R', 'G', 'B'] as const).map((ch, idx) => (
+                      <label key={ch} className="space-y-0.5">
+                        <span className="text-[9px] text-slate-400">{ch}</span>
+                        <input
+                          type="number"
+                          step={0.01}
+                          min={0}
+                          max={1}
+                          value={reflectivity[idx]}
+                          onChange={(e) => {
+                            const val = Math.max(0, Math.min(1, Number(e.target.value) || 0));
+                            setReflectivity((prev) => {
+                              const next: [number, number, number] = [...prev];
+                              next[idx] = val;
+                              return next;
+                            });
+                          }}
+                          className="w-full rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 font-mono text-[10px]"
+                        />
+                      </label>
+                    ))}
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="space-y-0.5">
+                      <span className="text-[10px] text-slate-400">Bumpmap Scale</span>
+                      <input
+                        type="number"
+                        step={0.1}
+                        min={0}
+                        max={20}
+                        value={bumpmapScale}
+                        onChange={(e) => setBumpmapScale(Number(e.target.value) || 1)}
+                        className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px]"
+                      />
+                    </label>
+                    <label className="space-y-0.5">
+                      <span className="text-[10px] text-slate-400">Quadro inicial</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={Math.max(0, frames.length - 1)}
+                        value={firstFrame}
+                        onChange={(e) =>
+                          setFirstFrame(Math.max(0, Math.min(frames.length - 1, Number(e.target.value) || 0)))
+                        }
+                        className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px]"
+                      />
+                    </label>
+                  </div>
+                </section>
+
+                {loadedResources.length > 0 && (
+                  <section className="space-y-1 border-t border-slate-800 pt-3">
+                    <h3 className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                      Recursos VTF v7.3+ ({loadedResources.length})
+                    </h3>
+                    <div className="space-y-1 font-mono text-[10px]">
+                      {loadedResources.map((r, i) => (
+                        <div
+                          key={`${r.tag}-${i}`}
+                          className="flex items-center justify-between rounded border border-slate-800 bg-slate-950 px-2 py-1"
+                        >
+                          <span className="text-sky-400">{r.tag}</span>
+                          <span className="text-slate-400">
+                            0x{r.offsetOrData.toString(16).toUpperCase()}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                )}
+              </>
+            )}
+
+            {/* ADJUSTMENTS & VMT TAB */}
+            {inspectorTab === 'adjust' && (
+              <>
+                <section className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                      Ajustes de Imagem
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() => setAdjustments({ ...DEFAULT_VTF_ADJUSTMENTS })}
+                      className="text-[10px] text-slate-400 hover:text-slate-200"
+                    >
+                      Zerar
+                    </button>
+                  </div>
+
+                  {(
+                    [
+                      ['brightness', 'Brilho', 0, 200, '%'],
+                      ['contrast', 'Contraste', 0, 200, '%'],
+                      ['saturation', 'Saturação', 0, 200, '%'],
+                      ['sharpen', 'Nitidez', 0, 100, '%'],
+                    ] as const
+                  ).map(([key, label, min, max, unit]) => (
+                    <label key={key} className="block space-y-0.5">
+                      <div className="flex justify-between text-[10px]">
+                        <span className="text-slate-300">{label}</span>
+                        <span className="font-mono text-orange-300">
+                          {adjustments[key]}
+                          {unit}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={min}
+                        max={max}
+                        value={adjustments[key]}
+                        onChange={(e) =>
+                          setAdjustments((prev) => ({ ...prev, [key]: Number(e.target.value) }))
+                        }
+                        className="h-1 w-full accent-orange-500"
+                      />
+                    </label>
+                  ))}
+
+                  <div className="grid grid-cols-2 gap-1.5 pt-1 text-[10px]">
+                    <label className="flex items-center gap-1.5 rounded border border-slate-800 bg-slate-950 px-2 py-1">
+                      <input
+                        type="checkbox"
+                        checked={adjustments.grayscale}
+                        onChange={(e) =>
+                          setAdjustments((prev) => ({ ...prev, grayscale: e.target.checked }))
+                        }
+                        className="accent-orange-500"
+                      />
+                      Escala cinza
+                    </label>
+                    <label className="flex items-center gap-1.5 rounded border border-slate-800 bg-slate-950 px-2 py-1">
+                      <input
+                        type="checkbox"
+                        checked={adjustments.invert}
+                        onChange={(e) =>
+                          setAdjustments((prev) => ({ ...prev, invert: e.target.checked }))
+                        }
+                        className="accent-orange-500"
+                      />
+                      Inverter cores
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => setAdjustments((prev) => ({ ...prev, flipH: !prev.flipH }))}
+                      className={`inline-flex items-center justify-center gap-1 rounded border px-2 py-1 ${
+                        adjustments.flipH
+                          ? 'border-orange-500 bg-orange-500/20 text-orange-300'
+                          : 'border-slate-800 bg-slate-950 text-slate-300'
+                      }`}
+                    >
+                      <FlipHorizontal className="h-3 w-3" />
+                      Espelhar H
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAdjustments((prev) => ({ ...prev, flipV: !prev.flipV }))}
+                      className={`inline-flex items-center justify-center gap-1 rounded border px-2 py-1 ${
+                        adjustments.flipV
+                          ? 'border-orange-500 bg-orange-500/20 text-orange-300'
+                          : 'border-slate-800 bg-slate-950 text-slate-300'
+                      }`}
+                    >
+                      <FlipVertical className="h-3 w-3" />
+                      Espelhar V
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1.5 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => handleApplyAdjustments(false)}
+                      className="rounded-md bg-sky-600 px-2 py-1.5 text-[11px] font-semibold text-white hover:bg-sky-500"
+                    >
+                      Aplicar quadro
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleApplyAdjustments(true)}
+                      className="rounded-md border border-sky-600/70 bg-sky-950/50 px-2 py-1.5 text-[11px] font-medium text-sky-300 hover:bg-sky-900/50"
+                    >
+                      Em todos ({frames.length})
+                    </button>
+                  </div>
+                </section>
+
+                <section className="space-y-2 border-t border-slate-800 pt-3">
+                  <h3 className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                    Gerador Normal Map (Sobel)
+                  </h3>
+                  <label className="block space-y-0.5">
+                    <div className="flex justify-between text-[10px]">
+                      <span className="text-slate-300">Intensidade</span>
+                      <span className="font-mono text-sky-300">{normalStrength.toFixed(1)}×</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.5}
+                      max={8}
+                      step={0.5}
+                      value={normalStrength}
+                      onChange={(e) => setNormalStrength(Number(e.target.value))}
+                      className="h-1 w-full accent-sky-500"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={handleGenerateNormalMap}
+                    className="w-full rounded-md border border-indigo-500/70 bg-indigo-950/50 px-2 py-1.5 text-[11px] font-medium text-indigo-200 hover:bg-indigo-900/50"
+                  >
+                    Converter quadro em Normal Map
+                  </button>
+                </section>
+
+                <section className="space-y-2 border-t border-slate-800 pt-3">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                      Material Valve (.VMT)
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={handleCopyVmt}
+                      className="inline-flex items-center gap-1 text-[10px] text-amber-400 hover:underline"
+                    >
+                      {vmtCopied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                      {vmtCopied ? 'Copiado' : 'Copiar'}
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <select
+                      value={vmtShader}
+                      onChange={(e) => setVmtShader(e.target.value as VmtShaderKind)}
+                      className="rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-[10px]"
+                    >
+                      <option value="UnlitGeneric">UnlitGeneric</option>
+                      <option value="LightmappedGeneric">LightmappedGeneric</option>
+                      <option value="VertexLitGeneric">VertexLitGeneric</option>
+                    </select>
+                    <input
+                      type="text"
+                      value={vmtSurfaceProp}
+                      onChange={(e) => setVmtSurfaceProp(e.target.value)}
+                      placeholder="surfaceprop (ex: metal)"
+                      className="rounded border border-slate-700 bg-slate-950 px-1.5 py-1 text-[10px]"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] text-slate-400">
+                      <span>Subpasta em materials/ (vazio = raiz)</span>
+                      <div className="flex flex-wrap gap-1">
+                        {(['', 'wzzm', 'vgui/logos', 'decals', 'props'] as const).map((dir) => (
+                          <button
+                            key={dir || 'root'}
+                            type="button"
+                            onClick={() => {
+                              setVmtFolder(dir);
+                              const base = fileName.trim().replace(/\.vtf$/i, '') || 'textura';
+                              setVmtPath(buildVmtTexturePath(dir, base));
+                            }}
+                            className={`rounded border px-1 py-0.5 font-mono text-[9px] ${
+                              vmtFolder === dir
+                                ? 'border-amber-500 bg-amber-500/20 text-amber-200'
+                                : 'border-slate-700 bg-slate-950 text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            {dir || 'Raiz'}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <input
+                      type="text"
+                      value={vmtFolder}
+                      onChange={(e) => {
+                        const f = e.target.value;
+                        setVmtFolder(f);
+                        const base = fileName.trim().replace(/\.vtf$/i, '') || 'textura';
+                        setVmtPath(buildVmtTexturePath(f, base));
+                      }}
+                      placeholder="(vazio = materials/ raiz) ou ex: minha_pasta"
+                      className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[10px]"
+                    />
+                  </div>
+                  <label className="block space-y-0.5">
+                    <span className="text-[10px] text-slate-400">$basetexture (relativo a materials/)</span>
+                    <input
+                      type="text"
+                      value={vmtPath}
+                      onChange={(e) => setVmtPath(e.target.value)}
+                      placeholder="nome_do_arquivo ou pasta/nome_do_arquivo"
+                      className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[10px]"
+                    />
+                  </label>
+                  <div className="grid grid-cols-2 gap-1 text-[10px]">
+                    {(
+                      [
+                        ['translucent', '$translucent', vmtTranslucent, setVmtTranslucent],
+                        ['alphaTest', '$alphatest', vmtAlphaTest, setVmtAlphaTest],
+                        ['noCull', '$nocull', vmtNoCull, setVmtNoCull],
+                        ['noDecal', '$nodecal', vmtNoDecal, setVmtNoDecal],
+                        ['ignoreZ', '$ignorez', vmtIgnoreZ, setVmtIgnoreZ],
+                        ['additive', '$additive', vmtAdditive, setVmtAdditive],
+                      ] as const
+                    ).map(([id, label, val, setter]) => (
+                      <label key={id} className="flex items-center gap-1 text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={val}
+                          onChange={(e) => setter(e.target.checked)}
+                          className="accent-amber-500"
+                        />
+                        {label}
+                      </label>
+                    ))}
+                  </div>
+                  {frames.length > 1 && (
+                    <label className="flex items-center gap-1.5 rounded border border-sky-800/70 bg-sky-950/30 px-2 py-1 text-[10px] text-sky-200">
+                      <input
+                        type="checkbox"
+                        checked={vmtAnimatedProxy}
+                        onChange={(e) => setVmtAnimatedProxy(e.target.checked)}
+                        className="accent-sky-500"
+                      />
+                      Incluir proxy AnimatedTexture ({animatedFps} FPS)
+                    </label>
+                  )}
+                  <pre className="overflow-x-auto rounded border border-slate-800 bg-slate-950 p-2 font-mono text-[10px] text-amber-200/90">
+                    {vmtPreview}
+                  </pre>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={handleDownloadVmt}
+                      className="inline-flex items-center justify-center gap-1 rounded-md border border-amber-600/70 bg-amber-950/40 px-2 py-1.5 text-[11px] font-medium text-amber-200 hover:bg-amber-900/40"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      .VMT
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleExportZipBundle}
+                      className="inline-flex items-center justify-center gap-1 rounded-md bg-sky-600 px-2 py-1.5 text-[11px] font-semibold text-white hover:bg-sky-500"
+                    >
+                      <Archive className="h-3.5 w-3.5" />
+                      Pacote .ZIP
+                    </button>
+                  </div>
+                </section>
+              </>
+            )}
+
+            {/* DIAGNOSTICS & TF2/HAMMER VALIDATOR TAB */}
+            {inspectorTab === 'diagnose' && (
+              <>
+                <section className="space-y-2">
+                  <div className="rounded-md border border-slate-800 bg-slate-950/80 p-2.5 text-[10px]">
+                    <div className="font-semibold text-orange-400">
+                      Destino correto no TF2 / Hammer
+                    </div>
+                    <div className="mt-1 break-all font-mono text-sky-300">
+                      tf/materials/{normalizeVmtTexturePath(vmtPath)}.vtf
+                    </div>
+                    <div className="break-all font-mono text-amber-300">
+                      tf/materials/{normalizeVmtTexturePath(vmtPath)}.vmt
+                    </div>
+                    <p className="mt-1.5 text-slate-400">
+                      Quadrado branco 64×64 ou xadrez preto e rosa no Hammer acontecem quando o
+                      caminho <span className="font-mono text-slate-200">$basetexture</span> no
+                      .VMT não bate com a pasta/nome real do .VTF ou quando{' '}
+                      <span className="font-mono text-slate-200">$translucent</span> está ativo em
+                      uma imagem ausente/opaca.
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleAutoFixForTf2}
+                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-[11px] font-semibold text-white shadow hover:bg-emerald-500"
+                  >
+                    <Wrench className="h-3.5 w-3.5" />
+                    Auto-corrigir para TF2 / Hammer
+                  </button>
+                </section>
+
+                <section className="space-y-1.5 border-t border-slate-800 pt-3">
+                  <h3 className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                    Checklist ({diagnostics.length})
+                  </h3>
+                  {diagnostics.map((issue) => (
+                    <div
+                      key={issue.id}
+                      className={`rounded-md border p-2 text-[10px] ${
+                        issue.severity === 'error'
+                          ? 'border-red-800/80 bg-red-950/40 text-red-200'
+                          : issue.severity === 'warn'
+                          ? 'border-amber-800/80 bg-amber-950/35 text-amber-200'
+                          : 'border-emerald-800/80 bg-emerald-950/35 text-emerald-200'
+                      }`}
+                    >
+                      <div className="font-semibold">{issue.title}</div>
+                      <div className="mt-0.5 opacity-90">{issue.detail}</div>
+                    </div>
+                  ))}
+                </section>
+
+                <section className="space-y-1.5 border-t border-slate-800 pt-3">
+                  <h3 className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                    Análise do Canal Alfa
+                  </h3>
+                  <div className="rounded border border-slate-800 bg-slate-950 p-2 font-mono text-[10px] text-slate-300">
+                    <div>
+                      Tipo:{' '}
+                      <strong className="text-sky-300">
+                        {activeAlphaStats.mode === 'opaque'
+                          ? 'Opaca (sem alfa)'
+                          : activeAlphaStats.mode === 'binary'
+                          ? 'Recorte 1-bit'
+                          : 'Suave (8-bit)'}
+                      </strong>
+                    </div>
+                    <div>
+                      Transparentes: {activeAlphaStats.transparentPixels.toLocaleString('pt-BR')} px
+                    </div>
+                    <div>
+                      Semitransparentes: {activeAlphaStats.partialPixels.toLocaleString('pt-BR')} px
+                    </div>
+                  </div>
+                </section>
+
+                <section className="space-y-1.5 border-t border-slate-800 pt-3">
+                  <h3 className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                    Inspetor Binário (Round-Trip)
+                  </h3>
+                  {verifiedRoundTrip?.ok ? (
+                    <div className="space-y-1.5 rounded border border-emerald-800/60 bg-slate-950 p-2 font-mono text-[10px]">
+                      <div className="font-semibold text-emerald-400">
+                        OK — Cabeçalho VTF v{verifiedRoundTrip.decoded.header.versionString} verificado
+                      </div>
+                      <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-slate-300">
+                        <span>headerSize: {verifiedRoundTrip.decoded.header.headerSize} B</span>
+                        <span>bytes: {formatVtfBytes(verifiedRoundTrip.bytes.byteLength)}</span>
+                        <span>
+                          size: {verifiedRoundTrip.decoded.header.width}×
+                          {verifiedRoundTrip.decoded.header.height}
+                        </span>
+                        <span>mips: {verifiedRoundTrip.decoded.header.mipmapCount}</span>
+                        <span>
+                          fmt: {getVtfFormatLabel(verifiedRoundTrip.decoded.header.highResFormat)}
+                        </span>
+                        <span>
+                          lowRes: {verifiedRoundTrip.decoded.header.lowResWidth}×
+                          {verifiedRoundTrip.decoded.header.lowResHeight}
+                        </span>
+                      </div>
+                      <div className="break-all rounded bg-slate-900 p-1.5 text-[9px] text-slate-400">
+                        {verifiedRoundTrip.headerHex}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="rounded border border-red-800/70 bg-red-950/40 p-2 text-[10px] text-red-200">
+                      {verifiedRoundTrip?.error ?? 'Aguardando verificação binária…'}
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleExportZipBundle}
+                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-sky-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-sky-500"
+                  >
+                    <Archive className="h-3.5 w-3.5" />
+                    Baixar Pacote TF2 (.ZIP)
+                  </button>
+                </section>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export default VtfEditorWindow;

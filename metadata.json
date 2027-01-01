@@ -1,0 +1,6 @@
+{
+  "name": "Wazzima Desktop",
+  "description": "Ambiente desktop em TypeScript inspirado no WikiDesktop, reunindo editores de escritório, imagem, vídeo, áudio MIDI, CAD 2D/3D, utilitários e gerenciador de janelas sem funções wiki.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
