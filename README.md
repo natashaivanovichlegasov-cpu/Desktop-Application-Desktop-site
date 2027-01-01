@@ -51,7 +51,7 @@ Conta com autenticação **Google Sign-In**, personalização individual persist
 
 ---
 
-## Aplicativos Integrados (24)
+## Aplicativos Integrados (25)
 
 ### Sistema
 - **Arquivos (`Navegador de Arquivos`)**: explorador unificado de aplicativos, categorias e recursos do desktop.
@@ -81,6 +81,7 @@ Conta com autenticação **Google Sign-In**, personalização individual persist
 - **CAD WAZ 3D**: modelagem paramétrica mecânica 3D com peças, materiais e exportação STL/GLB.
 - **Editor VTF**: editor de texturas Valve Texture Format com compressão DXT e normal maps.
 - **BSPSRC**: descompilador Source Engine BSP para Hammer VMF com visualização 2D.
+- **Hammer Online**: editor Valve Hammer no navegador com 4 vistas (3D Three.js + Topo/Frente/Lateral), abertura de arquivos `.vpk` (simples ou multi-part `*_dir.vpk`), pasta de modelos `.mdl`, conexão à pasta raiz do projeto em tempo real (leitura/escrita), decodificação de texturas `.vtf`/`.vmt`, importação `.vmf`/`.bsp` e geração de scripts VBSP/VVIS/VRAD.
 
 ### Utilitários
 - **Bloco de Notas**: editor multi-abas com suporte a Markdown, busca regex e salvamento automático.

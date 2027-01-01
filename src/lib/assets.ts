@@ -201,6 +201,16 @@ export const DEFAULT_DESKTOP_SHORTCUTS: DesktopShortcutDef[] = [
     defaultX: 236,
     defaultY: 330,
   },
+  {
+    id: 'app-hammer',
+    label: 'Hammer Online',
+    description: 'Editor Valve Hammer online com VPK, texturas VTF/VMT, modelos MDL e pasta raiz em tempo real',
+    category: 'engenharia',
+    icon: 'hammer',
+    actionKind: 'hammer',
+    defaultX: 236,
+    defaultY: 432,
+  },
 
   // Coluna 4 — Utilitários & Sistema
   {

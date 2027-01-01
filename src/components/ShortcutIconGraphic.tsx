@@ -11,6 +11,7 @@ import {
   FileText,
   FolderOpen,
   Gamepad2,
+  Hammer,
   Image as ImageIcon,
   Layers,
   Music,
@@ -61,6 +62,8 @@ export function renderShortcutIcon(icon: ShortcutIconName, className = 'h-5 w-5'
       return <Box className={`${className} text-amber-400`} />;
     case 'fileCode':
       return <FileCode className={`${className} text-orange-300`} />;
+    case 'hammer':
+      return <Hammer className={`${className} text-amber-400`} />;
     case 'radio':
       return <Radio className={`${className} text-rose-400`} />;
     case 'gamepad':
@@ -110,6 +113,8 @@ export function renderWindowIcon(kind: WindowKind, className = 'h-3.5 w-3.5') {
       return <ImageIcon className={`${className} text-orange-500`} />;
     case 'bspsrc':
       return <FileCode className={`${className} text-orange-500`} />;
+    case 'hammer':
+      return <Hammer className={`${className} text-amber-500`} />;
     case 'notepad':
       return <NotebookPen className={`${className} text-lime-500`} />;
     case 'calculator':

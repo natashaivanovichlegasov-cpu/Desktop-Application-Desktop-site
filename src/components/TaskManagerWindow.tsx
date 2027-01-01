@@ -119,6 +119,7 @@ const WINDOW_KIND_LABELS: Record<WindowKind, string> = {
   appearance: 'Aparência',
   vtf: 'Editor VTF',
   bspsrc: 'BSPSRC (BSP → VMF)',
+  hammer: 'Hammer Online (VMF / VPK)',
   cloudsync: "Don't play fool, Chronus (Firebase)",
 };
 
@@ -146,6 +147,7 @@ const WINDOW_BASE_WEIGHT_MB: Record<WindowKind, number> = {
   appearance: 3.1,
   vtf: 9.5,
   bspsrc: 11.0,
+  hammer: 24.0,
   cloudsync: 3.4,
 };
 
@@ -181,6 +183,8 @@ function renderWindowKindIcon(kind: WindowKind) {
       return <Flame className="h-3.5 w-3.5 text-orange-500" />;
     case 'bspsrc':
       return <Hammer className="h-3.5 w-3.5 text-amber-500" />;
+    case 'hammer':
+      return <Hammer className="h-3.5 w-3.5 text-orange-500" />;
     case 'cad':
       return <DraftingCompass className="h-3.5 w-3.5 text-sky-500" />;
     case 'inventor3d':

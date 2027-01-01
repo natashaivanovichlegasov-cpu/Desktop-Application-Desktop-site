@@ -113,6 +113,9 @@ const VtfEditorWindow = lazy(() =>
 const BspSrcWindow = lazy(() =>
   import('./components/BspSrcWindow').then((m) => ({ default: m.BspSrcWindow }))
 );
+const HammerEditorWindow = lazy(() =>
+  import('./components/HammerEditorWindow').then((m) => ({ default: m.HammerEditorWindow }))
+);
 const YouTubeLiveWindow = lazy(() => import('./components/YouTubeLiveWindow'));
 const SourceGameWindow = lazy(() =>
   import('./components/SourceGameWindow').then((m) => ({ default: m.SourceGameWindow }))
@@ -144,6 +147,7 @@ const WINDOW_DEFAULTS: Record<WindowKind, { title: string; w: number; h: number 
   inventor3d: { title: 'CAD WAZ — Modelagem Paramétrica 3D', w: 1240, h: 760 },
   vtf: { title: 'Editor VTF — Valve Texture Format', w: 1180, h: 740 },
   bspsrc: { title: 'BSPSRC — Descompilador BSP → VMF', w: 1180, h: 740 },
+  hammer: { title: 'Valve Hammer Online — Editor de Mapas VMF/VPK', w: 1280, h: 780 },
   notepad: { title: 'Bloco de Notas', w: 1040, h: 680 },
   calculator: { title: 'Calculadora', w: 680, h: 620 },
   dictionary: { title: 'Dicionário da Língua Portuguesa', w: 1000, h: 660 },
@@ -992,6 +996,8 @@ export default function App() {
         return <VtfEditorWindow onDirtyChange={onDirty} />;
       case 'bspsrc':
         return <BspSrcWindow />;
+      case 'hammer':
+        return <HammerEditorWindow onDirtyChange={onDirty} />;
       case 'ytlive':
         return <YouTubeLiveWindow />;
       case 'sourcegame':
