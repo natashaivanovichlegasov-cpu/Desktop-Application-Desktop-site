@@ -6,6 +6,7 @@ import { renderShortcutIcon } from './ShortcutIconGraphic';
 
 interface GlobalSearchPopupProps {
   open: boolean;
+  isStaff?: boolean;
   onClose: () => void;
   onOpenApp: (kind: WindowKind, opts?: { initialPath?: string }) => void;
   onToggleTheme: () => void;
@@ -14,6 +15,7 @@ interface GlobalSearchPopupProps {
 
 export function GlobalSearchPopup({
   open,
+  isStaff = false,
   onClose,
   onOpenApp,
   onToggleTheme,
@@ -35,10 +37,11 @@ export function GlobalSearchPopup({
     const q = query.trim().toLowerCase();
     const appItems = DEFAULT_DESKTOP_SHORTCUTS.filter(
       (s) =>
-        !q ||
-        s.label.toLowerCase().includes(q) ||
-        s.description.toLowerCase().includes(q) ||
-        CATEGORY_LABELS[s.category].toLowerCase().includes(q)
+        (s.actionKind !== 'adminpanel' || isStaff) &&
+        (!q ||
+          s.label.toLowerCase().includes(q) ||
+          s.description.toLowerCase().includes(q) ||
+          CATEGORY_LABELS[s.category].toLowerCase().includes(q))
     ).map((s) => ({
       id: s.id,
       title: s.label,
@@ -81,7 +84,7 @@ export function GlobalSearchPopup({
         run: a.run,
       })),
     ];
-  }, [query, onOpenApp, onToggleTheme, onResetIcons]);
+  }, [query, isStaff, onOpenApp, onToggleTheme, onResetIcons]);
 
   if (!open) return null;
 

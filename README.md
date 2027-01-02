@@ -48,18 +48,29 @@ Conta com autenticação **Google Sign-In**, personalização individual persist
 - **Alerta de senha irrecuperável e LGPD**:
   - Durante a criação da senha, o usuário é alertado de que **é impossível resgatar a senha original** em caso de perda ou esquecimento.
   - Nem mesmo o burocrata, administradores ou programadores têm acesso à senha ou ao conteúdo cifrado; conforme a **LGPD**, os dados são restritos exclusivamente ao usuário.
+  - **Proibição estrita de divulgação**: avisos claros são exibidos na criação da senha, na tela de login (`unlock`), na tela de conta bloqueada e no formulário **Contato Admin**. Caso a senha de criptografia real seja detectada localmente (Zero-Knowledge, sem enviá-la ao banco) em uma mensagem de contestação ou contato, a mensagem é descartada no navegador e contas comuns são **bloqueadas automaticamente** (`auto_password_leak`).
 
 ---
 
-## Aplicativos Integrados (25)
+## Aplicativos Integrados (26)
 
 ### Sistema
 - **Arquivos (`Navegador de Arquivos`)**: explorador unificado de aplicativos, categorias e recursos do desktop.
 - **Aparência (`Personalização & Aparência`)**: temas claro/escuro, papéis de parede, dimensões, transparência e opções de acessibilidade.
 - **Ger. Tarefas (`Gerenciador de Tarefas`)**: acompanhamento de janelas abertas, uso de memória JS, nós DOM e FPS em tempo real.
-- **Console (`Console do Sistema`)**: terminal de comandos para abrir apps, alternar tema/papel de parede e inspecionar o estado do desktop.
+- **Console (`Console do Sistema`)**: terminal de comandos para abrir apps, alternar tema/papel de parede e inspecionar o estado do desktop (aliases: `admin`, `burocrata`, `checkuser`, `usuarios`).
 - **Propriedades**: informações do sistema e dos atalhos da área de trabalho.
 - **Chronus DB (`Banco Firebase`)**: gestão de sincronização, notas, backups, desenhos na nuvem e criptografia da conta.
+- **Administração & CheckUser** *(acesso restrito a Administradores e Burocratas)*:
+  - **Visão Geral**: indicadores de contas Google cadastradas, sessões recentes, IPs sinalizados/bloqueados e clusters suspeitos.
+  - **Gestão de Usuários**: bloqueio/suspensão/reativação com motivo (com bloqueio imediato no login), isenção contra bloqueio automático, notas internas de risco e promoção/rebaixamento de papéis (`usuário` ↔ `administrador` ↔ `burocrata`, exclusivo para burocratas).
+  - **Checagem de IP**: histórico de sessões, agrupamento por IP/sub-rede (`/24` e `/64`), lista de observação/sinalização/bloqueio e mascaramento de IP (LGPD).
+  - **Detecção & Bloqueio Automático de Contas Fantoches**: correlação por IP exato, hash HMAC de IP, sub-rede, assinatura de dispositivo/navegador, fuso/idioma e alternância rápida (< 10 min). No login, contas comuns (`user`) que coincidam em IP ou dispositivo via índice anonimizado (`sockpuppetSignals`, sem IP bruto nem e-mail) são bloqueadas automaticamente quando atingem pontuação `>= 50`.
+  - **Proteção Permanente de Burocratas**: as contas `natashaivanovichlegasov@gmail.com` e `pedrohenriquecardonaperes@gmail.com` possuem imunidade garantida tanto nas regras do Firestore quanto no motor antifantoche — nunca são bloqueadas, suspensas ou rebaixadas (nem automaticamente nem manualmente).
+  - **Bloqueios Fantoches (Gestão de Suspeitas)**: aba dedicada para listar contas bloqueadas automaticamente por suspeita de fantoche, com score e UID correlacionado, varredura em lote (`Reavaliar e bloquear suspeitos`), **Aprovar e Liberar (Isentar)**, reativação sem isenção e lista de contas legítimas aprovadas.
+  - **Contestações & Contato Admin**: aba dedicada para revisar contestações enviadas diretamente da tela de conta bloqueada e mensagens do formulário **Contato Admin** (no Chronus DB), permitindo responder e marcar como `Em análise`, `Resolvida` ou `Recusada`.
+  - **Auditoria Imutável**: registro de ações administrativas com exportação CSV protegida contra *formula injection* (incluindo origem do bloqueio, score e status de isenção).
+  - **Privacidade Zero-Knowledge**: o painel nunca exibe ou descriptografa arquivos cifrados dos usuários.
 
 ### Escritório
 - **Writer**: editor de documentos de texto com páginas, tabelas e exportação.
@@ -81,7 +92,7 @@ Conta com autenticação **Google Sign-In**, personalização individual persist
 - **CAD WAZ 3D**: modelagem paramétrica mecânica 3D com peças, materiais e exportação STL/GLB.
 - **Editor VTF**: editor de texturas Valve Texture Format com compressão DXT e normal maps.
 - **BSPSRC**: descompilador Source Engine BSP para Hammer VMF com visualização 2D.
-- **Hammer Online**: editor Valve Hammer no navegador com 4 vistas (3D Three.js com cache incremental, navegação `WASD`/`QE`, normal maps `$bumpmap` e pré-visualização de luzes + 2D com 8 alças de redimensionamento), histórico Desfazer/Refazer (`Ctrl+Z`/`Ctrl+Y`), formas (`Bloco`, `Rampa`, `Cilindro`), **Make Hollow**, **Tie to Entity**, **Face Edit Sheet** (escala/shift/rotação/Fit e substituição em lote de texturas), **VisGroups** & outliner da cena, detecção de *leaks* e estatísticas de lightmap, leitura de `.vpk`, pasta de modelos `.mdl`, pasta raiz em tempo real e scripts `VBSP`/`VVIS`/`VRAD`.
+- **Hammer Online**: editor Valve Hammer no navegador com 4 vistas (3D Three.js com cache incremental, navegação `WASD`/`QE`, normal maps `$bumpmap`, pré-visualização de luzes, presets de céu `Estúdio`/`Dia`/`Pôr do Sol`/`Noite` e sobreposição *Wireframe Overlay* + 2D com 8 alças de redimensionamento), histórico Desfazer/Refazer (`Ctrl+Z`/`Ctrl+Y`), **rascunho automático local**, formas (`Bloco`, `Rampa`, `Escada`, `Arco`, `Cilindro 8/12/16`), **Ferramenta de Corte (Clipping Tool `5` — Frente/Trás/Ambos)**, **Girar 90° (`R`)/Espelhar** (`X`/`Y`/`Z`), **Make Hollow**, **Tie to Entity**, **Face Edit Sheet** (escala/shift/rotação, **Fit**, **Justify UV** `L/R/T/B/C` e substituição em lote de texturas), **VisGroups**, **Cordon Bounds**, conexões visuais de entidades (`target`/`targetname`), **Verificar Problemas (`Alt+P`)**, detecção de *leaks*, estatísticas de lightmap, leitura de `.vpk`, pasta de modelos `.mdl`, pasta raiz em tempo real, **exportação `.obj` (Blender)** e scripts `VBSP`/`VVIS`/`VRAD`.
 
 ### Utilitários
 - **Bloco de Notas**: editor multi-abas com suporte a Markdown, busca regex e salvamento automático.
@@ -97,6 +108,7 @@ O servidor (`server.ts`) serve o aplicativo React/Vite na porta `3000` com prote
 - `GET /api/music` — listagem das faixas `.mp3` disponíveis em `public/music`.
 - `GET /music/*.mp3` — reprodução estática segura de faixas de áudio (com bloqueio de *path traversal*, bytes nulos, dotfiles e extensões não-`.mp3`).
 - `GET /api/dictionary?word=...` — consulta com cache e limite de taxa (`60 req/min` por IP) ao Dicionário Aberto para o aplicativo Dicionário.
+- `GET /api/client-ip` — retorna `{ ip, ipPrefix, ipHash, userAgent, serverTime }` com `Cache-Control: no-store` e limite de taxa (`30 req/min` por IP) para registro CheckUser e correlação de contas fantoches (utiliza `IP_HASH_SECRET` do `.env.example`, ou segredo aleatório em memória como fallback).
 
 ---
 
@@ -132,8 +144,8 @@ O servidor (`server.ts`) serve o aplicativo React/Vite na porta `3000` com prote
 
 - **Helmet (`serverSecurity.ts`)**: cabeçalhos HTTP de segurança (`Content-Security-Policy`, `X-Content-Type-Options`, `Referrer-Policy`, `Cross-Origin-Opener-Policy`, `Permissions-Policy` e `HSTS` em produção), compatíveis com pré-visualização em iframe e popup do Google Sign-In, além de limite de taxa (`60 req/min` por IP) em `/api/dictionary`.
 - **Proteção contra conteúdo inseguro (Writer & Vite)**: `sanitizeDocHtml` remove scripts, tags perigosas, eventos inline e estilos inseguros tanto ao carregar documentos/revisões quanto antes de renderizá-los no editor, e aplica `rel="noopener noreferrer"` em links externos. O Vite bloqueia o acesso direto a `.env*`, regras `.rules`, `server.ts`, `serverSecurity.ts` e arquivos de configuração/teste.
-- **Vitest (`vitest.config.ts`)**: **15 testes aprovados** (4 arquivos) cobrindo criptografia AES-256-GCM/PBKDF2 (12+ caracteres, maiúscula, minúscula, 3+ números, senha incorreta, adulteração de ciphertext), sanitização HTML, validação de URLs, confinamento de caminhos, cabeçalhos Helmet, rate limiting e isolamento da galeria por conta Google.
-- **Playwright (`playwright.config.ts`)**: **4 testes HTTP aprovados** validando cabeçalhos Helmet, remoção de `X-Powered-By`, favicon, metadados, bloqueio de *path traversal* em `/music` e validação de entrada em `/api/dictionary`. O teste visual com navegador está pronto para execução em ambientes com Chromium instalado.
+- **Vitest (`vitest.config.ts`)**: **43 testes aprovados** (6 arquivos) cobrindo CheckUser/contas fantoches, bloqueio automático (`evaluateAutoSockpuppetBlock`), proteção dos dois burocratas e contas isentas, detecção local Zero-Knowledge de vazamento de senha em mensagens (`detectEncryptionPasswordLeak`), mascaramento LGPD, CSV seguro contra *formula injection*, validação/HMAC de IP, parsers/motor Valve Hammer (VPK, VMT, MDL, VMF, Clip, Escada, Arco, Rotate/Flip, UV Fit/Justify, VisGroups, Cordon/I/O, Alt+P, leaks e exportação `.obj`), criptografia AES-256-GCM/PBKDF2 (12+ caracteres, maiúscula, minúscula, 3+ números, senha incorreta, adulteração de ciphertext), sanitização HTML, validação de URLs, confinamento de caminhos, cabeçalhos Helmet, rate limiting e isolamento da galeria por conta Google.
+- **Playwright (`playwright.config.ts`)**: **5 testes HTTP aprovados** validando cabeçalhos Helmet, remoção de `X-Powered-By`, favicon, metadados, `/api/client-ip` (`no-store` + hash HMAC), bloqueio de *path traversal* em `/music` e validação de entrada em `/api/dictionary`. O teste visual com navegador está pronto para execução em ambientes com Chromium instalado.
 - **Lighthouse CI (`.lighthouserc.json`)**: auditoria automatizada de acessibilidade, boas práticas, SEO e desempenho (com `aria-label` nos controles de visibilidade de senha, `theme-color` e `robots` configurados).
 - **Auditoria de dependências (`bun audit`)**: 612 pacotes verificados, **0 vulnerabilidades** conhecidas.
 - **Relatório completo**: consulte [`walkthrough.md`](./walkthrough.md) e [`security_spec.md`](./security_spec.md).

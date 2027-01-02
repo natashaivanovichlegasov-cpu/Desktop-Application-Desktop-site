@@ -121,6 +121,7 @@ const WINDOW_KIND_LABELS: Record<WindowKind, string> = {
   bspsrc: 'BSPSRC (BSP → VMF)',
   hammer: 'Hammer Online (VMF / VPK)',
   cloudsync: "Don't play fool, Chronus (Firebase)",
+  adminpanel: 'Administração & CheckUser',
 };
 
 const WINDOW_BASE_WEIGHT_MB: Record<WindowKind, number> = {
@@ -149,6 +150,7 @@ const WINDOW_BASE_WEIGHT_MB: Record<WindowKind, number> = {
   bspsrc: 11.0,
   hammer: 24.0,
   cloudsync: 3.4,
+  adminpanel: 4.2,
 };
 
 function renderWindowKindIcon(kind: WindowKind) {
@@ -203,6 +205,8 @@ function renderWindowKindIcon(kind: WindowKind) {
       return <Terminal className="h-3.5 w-3.5 text-emerald-500" />;
     case 'cloudsync':
       return <Database className="h-3.5 w-3.5 text-sky-500" />;
+    case 'adminpanel':
+      return <ShieldCheck className="h-3.5 w-3.5 text-amber-500" />;
   }
 }
 

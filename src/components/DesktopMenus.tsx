@@ -19,6 +19,7 @@ interface DesktopMenusProps {
   activeMenu: TaskbarMenuId;
   userEmail?: string | null;
   encryptionActive?: boolean;
+  isStaff?: boolean;
   onSignOut?: () => void;
   onClose: () => void;
   onOpenApp: (kind: WindowKind, opts?: { initialPath?: string; shortcutId?: string }) => void;
@@ -38,6 +39,7 @@ export function DesktopMenus({
   activeMenu,
   userEmail,
   encryptionActive,
+  isStaff = false,
   onSignOut,
   onClose,
   onOpenApp,
@@ -45,6 +47,10 @@ export function DesktopMenus({
   onCascadeWindows,
 }: DesktopMenusProps) {
   if (!activeMenu) return null;
+
+  const visibleShortcuts = DEFAULT_DESKTOP_SHORTCUTS.filter(
+    (s) => s.actionKind !== 'adminpanel' || isStaff
+  );
 
   const panelClass =
     'fixed bottom-14 z-[950] overflow-hidden rounded-xl border border-slate-300/80 bg-white/95 text-slate-900 shadow-2xl backdrop-blur-xl dark:border-slate-700/80 dark:bg-slate-900/95 dark:text-slate-100';
@@ -81,14 +87,14 @@ export function DesktopMenus({
             <div className="min-w-0">
               <p className="truncate text-sm font-semibold">Wazzima Desktop</p>
               <p className="truncate text-xs text-slate-500 dark:text-slate-400">
-                {DEFAULT_DESKTOP_SHORTCUTS.length} aplicativos integrados
+                {visibleShortcuts.length} aplicativos integrados
               </p>
             </div>
           </div>
 
           <div className="min-h-0 flex-1 overflow-y-auto p-2.5">
             {CATEGORIES.map((cat) => {
-              const items = DEFAULT_DESKTOP_SHORTCUTS.filter((s) => s.category === cat);
+              const items = visibleShortcuts.filter((s) => s.category === cat);
               if (items.length === 0) return null;
               return (
                 <div key={cat} className="mb-3 last:mb-0">
@@ -190,6 +196,16 @@ export function DesktopMenus({
               <Database className="h-4 w-4 text-sky-500" />
               <span>Banco Firebase (Chronus)</span>
             </button>
+            {isStaff && (
+              <button
+                type="button"
+                onClick={() => launch('adminpanel')}
+                className={itemClass}
+              >
+                <ShieldCheck className="h-4 w-4 text-amber-500" />
+                <span>Administração & CheckUser</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => launch('properties')}

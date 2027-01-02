@@ -2006,7 +2006,7 @@ export const AlphaPlayerV1Window: React.FC<AlphaPlayerV1WindowProps> = ({
     if (!isPlaying) {
       drawCanvas(playhead);
       syncMediaElements(playhead, false);
-      setVuLevels({ l: 0, r: 0 });
+      setVuLevels((prev) => (prev.l === 0 && prev.r === 0 ? prev : { l: 0, r: 0 }));
     }
   }, [drawCanvas, isPlaying, playhead, previewHalfRes, project, syncMediaElements]);
 

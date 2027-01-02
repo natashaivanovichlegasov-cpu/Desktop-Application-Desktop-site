@@ -250,6 +250,124 @@
         }
       },
       "required": ["ownerId", "sizeBytes", "createdAt", "updatedAt"]
+    },
+    "UserDirectoryEntry": {
+      "title": "UserDirectoryEntry",
+      "description": "Diretório de contas Google cadastradas com papel RBAC (user/admin/bureaucrat), status de moderação e metadados de último acesso para checagem de IP e contas fantoches.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "role": { "type": "string", "enum": ["user", "admin", "bureaucrat"] },
+        "status": { "type": "string", "enum": ["active", "suspended", "blocked"] },
+        "blockSource": { "type": "string", "enum": ["none", "manual", "auto_sockpuppet", "auto_password_leak"] },
+        "autoBlockScore": { "type": "integer" },
+        "autoBlockMatchedUid": { "type": "string", "maxLength": 128 },
+        "sockpuppetExempt": { "type": "boolean" },
+        "blockReason": { "type": "string", "maxLength": 300 },
+        "blockedBy": { "type": "string", "maxLength": 128 },
+        "riskNote": { "type": "string", "maxLength": 400 },
+        "lastIp": { "type": "string", "maxLength": 64 },
+        "lastIpPrefix": { "type": "string", "maxLength": 64 },
+        "lastIpHash": { "type": "string", "maxLength": 128 },
+        "lastDeviceHash": { "type": "string", "maxLength": 128 },
+        "lastUserAgent": { "type": "string", "maxLength": 260 },
+        "loginCount": { "type": "integer" },
+        "firstSeenAt": { "type": "string", "format": "date-time" },
+        "lastSeenAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "role", "status", "loginCount", "firstSeenAt", "lastSeenAt", "createdAt", "updatedAt"]
+    },
+    "UserSessionLog": {
+      "title": "UserSessionLog",
+      "description": "Registro imutável de sessões/logins (CheckUser) com IP, prefixo de sub-rede, hash HMAC e assinatura de dispositivo.",
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "ip": { "type": "string", "maxLength": 64 },
+        "ipPrefix": { "type": "string", "maxLength": 64 },
+        "ipHash": { "type": "string", "maxLength": 128 },
+        "deviceHash": { "type": "string", "maxLength": 128 },
+        "userAgent": { "type": "string", "maxLength": 260 },
+        "screenSig": { "type": "string", "maxLength": 64 },
+        "timezone": { "type": "string", "maxLength": 64 },
+        "language": { "type": "string", "maxLength": 32 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["sessionId", "uid", "email", "displayName", "ip", "ipPrefix", "ipHash", "deviceHash", "userAgent", "createdAt"]
+    },
+    "IpFlagEntry": {
+      "title": "IpFlagEntry",
+      "description": "Lista de observação, sinalização ou bloqueio de endereços IP e prefixos de sub-rede.",
+      "type": "object",
+      "properties": {
+        "ipOrPrefix": { "type": "string", "minLength": 3, "maxLength": 64 },
+        "status": { "type": "string", "enum": ["watch", "flagged", "blocked"] },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdByEmail": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ipOrPrefix", "status", "reason", "createdBy", "createdByEmail", "createdAt", "updatedAt"]
+    },
+    "AuditLogEntry": {
+      "title": "AuditLogEntry",
+      "description": "Trilha imutável de auditoria das ações administrativas e burocráticas.",
+      "type": "object",
+      "properties": {
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorEmail": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "actorRole": { "type": "string", "enum": ["admin", "bureaucrat"] },
+        "action": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "targetType": { "type": "string", "enum": ["user", "ip", "session", "system"] },
+        "targetId": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["actorUid", "actorEmail", "actorRole", "action", "targetType", "targetId", "summary", "createdAt"]
+    },
+    "SockpuppetSignal": {
+      "title": "SockpuppetSignal",
+      "description": "Índice anônimo (sem IP bruto nem e-mail) de hashes HMAC de IP e dispositivo para detecção e bloqueio automático de contas fantoches sem expor PII entre usuários.",
+      "type": "object",
+      "properties": {
+        "signalId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "signalType": { "type": "string", "enum": ["ip", "device"] },
+        "signalHash": { "type": "string", "minLength": 4, "maxLength": 128 },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "isProtectedBureaucrat": { "type": "boolean" },
+        "flagged": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["signalId", "signalType", "signalHash", "ownerUid", "isProtectedBureaucrat", "flagged", "createdAt", "updatedAt"]
+    },
+    "BlockAppeal": {
+      "title": "BlockAppeal",
+      "description": "Contestações de bloqueio de conta e mensagens de contato com a administração (verificadas localmente para nunca conter a senha de criptografia).",
+      "type": "object",
+      "properties": {
+        "appealId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "kind": { "type": "string", "enum": ["block_appeal", "admin_contact"] },
+        "message": { "type": "string", "minLength": 1, "maxLength": 1500 },
+        "status": { "type": "string", "enum": ["open", "reviewing", "resolved", "rejected"] },
+        "adminResponse": { "type": "string", "maxLength": 600 },
+        "handledBy": { "type": "string", "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["appealId", "uid", "email", "displayName", "kind", "message", "status", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -272,6 +390,30 @@
     "/users/{userId}/cloudBackups/{backupId}": {
       "schema": { "$ref": "#/entities/CloudBackup" },
       "description": "Backups de projetos e estado local dos aplicativos desktop."
+    },
+    "/userDirectory/{userId}": {
+      "schema": { "$ref": "#/entities/UserDirectoryEntry" },
+      "description": "Diretório de contas Google com papel RBAC, status e metadados de último acesso (PII restrita ao titular ou admins/burocratas)."
+    },
+    "/userSessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/UserSessionLog" },
+      "description": "Histórico imutável de acessos e IPs (CheckUser) para detecção de contas fantoches."
+    },
+    "/ipFlags/{flagId}": {
+      "schema": { "$ref": "#/entities/IpFlagEntry" },
+      "description": "IPs e sub-redes sinalizados ou bloqueados pela administração."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLogEntry" },
+      "description": "Registro imutável de auditoria administrativa e burocrática."
+    },
+    "/sockpuppetSignals/{signalId}": {
+      "schema": { "$ref": "#/entities/SockpuppetSignal" },
+      "description": "Índice anônimo de hashes (IP/dispositivo) para bloqueio automático de possíveis contas fantoches."
+    },
+    "/blockAppeals/{appealId}": {
+      "schema": { "$ref": "#/entities/BlockAppeal" },
+      "description": "Contestações de bloqueio e mensagens de contato enviadas pelos usuários à administração."
     }
   }
 }

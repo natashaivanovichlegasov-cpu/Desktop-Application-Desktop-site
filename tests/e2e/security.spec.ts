@@ -52,6 +52,24 @@ test.describe('Segurança HTTP, headers Helmet e rotas protegidas', () => {
     const missing = await request.get('/api/does-not-exist');
     expect(missing.status()).toBe(404);
   });
+
+  test('retorna metadados de IP com Cache-Control no-store em /api/client-ip', async ({ request }) => {
+    const res = await request.get('/api/client-ip');
+    expect(res.ok()).toBeTruthy();
+    expect(res.headers()['cache-control']).toContain('no-store');
+
+    const body = (await res.json()) as {
+      ip: string;
+      ipPrefix: string;
+      ipHash: string;
+      serverTime: string;
+    };
+    expect(typeof body.ip).toBe('string');
+    expect(body.ip.length).toBeGreaterThan(0);
+    expect(typeof body.ipPrefix).toBe('string');
+    expect(body.ipHash).toMatch(/^[0-9a-f]{32}$/);
+    expect(Number.isNaN(Date.parse(body.serverTime))).toBe(false);
+  });
 });
 
 test.describe('Interface inicial (AuthGateScreen)', () => {

@@ -46,6 +46,15 @@ export function validateEncryptionPassword(password: string): PasswordValidation
 export const WRONG_PASSWORD_MESSAGE =
   'Senha de criptografia incorreta. Os arquivos protegidos não puderam ser abertos.';
 
+export const PASSWORD_SHARING_FORBIDDEN_TITLE =
+  'Proibido divulgar sua senha de criptografia';
+
+export const PASSWORD_SHARING_FORBIDDEN_MESSAGE =
+  'Nunca informe sua senha de criptografia a ninguém — nem mesmo a um administrador ou burocrata. A divulgação é estritamente proibida e, se a senha for detectada em uma mensagem de contestação ou contato com a administração, a conta será bloqueada automaticamente.';
+
+export const PASSWORD_LEAK_BLOCK_REASON =
+  'Bloqueio automático: tentativa de divulgação da senha de criptografia em mensagem de contestação ou contato com a administração.';
+
 export interface EncryptionSetupResult {
   saltBase64: string;
   iterations: number;
@@ -216,4 +225,85 @@ export async function decryptJson<T>(
   } catch {
     return { ok: false, error: WRONG_PASSWORD_MESSAGE };
   }
+}
+
+const MAX_LEAK_CANDIDATES = 8;
+
+/**
+ * Extracts bounded candidate substrings from a user message (appeal or admin contact)
+ * that could plausibly contain the account's encryption password.
+ * Candidates are checked strictly in memory against the local PBKDF2/AES-GCM verifier
+ * and are never logged or transmitted.
+ */
+export function extractPasswordCandidates(message: string): string[] {
+  const seen = new Set<string>();
+  const candidates: string[] = [];
+
+  const push = (raw: string | undefined) => {
+    if (!raw) return;
+    const trimmed = raw.trim();
+    if (trimmed.length < ENCRYPTION_MIN_PASSWORD_LENGTH || trimmed.length > 256) return;
+    if (seen.has(trimmed)) return;
+    seen.add(trimmed);
+    candidates.push(trimmed);
+  };
+
+  // 1. Whole trimmed message (e.g., user pasted only the password)
+  const fullTrimmed = message.trim();
+  if (fullTrimmed.length >= ENCRYPTION_MIN_PASSWORD_LENGTH && fullTrimmed.length <= 256 && !/\s/.test(fullTrimmed)) {
+    push(fullTrimmed);
+  }
+
+  // 2. Explicit password-introduction patterns (Portuguese/English)
+  const labelRegex = /(?:senha|password|chave|pass)\s*(?:é|e|is|:|=)\s*["'`]?([^\s"'`,;]{12,128})["'`]?/gi;
+  let match: RegExpExecArray | null;
+  while ((match = labelRegex.exec(message)) !== null) {
+    push(match[1]);
+    if (candidates.length >= MAX_LEAK_CANDIDATES) return candidates;
+  }
+
+  // 3. Quoted substrings that satisfy minimum strength characteristics
+  const quoteRegex = /["'`]([^"'`\r\n]{12,128})["'`]/g;
+  while ((match = quoteRegex.exec(message)) !== null) {
+    const val = match[1].trim();
+    if (validateEncryptionPassword(val).valid) {
+      push(val);
+      if (candidates.length >= MAX_LEAK_CANDIDATES) return candidates;
+    }
+  }
+
+  // 4. Standalone whitespace-separated tokens matching password strength rules
+  const tokens = message.split(/[\s,;()[\]{}<>]+/);
+  for (const tok of tokens) {
+    if (tok.length < ENCRYPTION_MIN_PASSWORD_LENGTH) continue;
+    const cleaned = tok.replace(/^[.!?"'`]+|[.!?"'`]+$/g, '');
+    if (validateEncryptionPassword(cleaned).valid) {
+      push(cleaned);
+      if (candidates.length >= MAX_LEAK_CANDIDATES) return candidates;
+    }
+  }
+
+  return candidates;
+}
+
+/**
+ * Checks locally (Zero-Knowledge) whether a free-text appeal/contact message
+ * contains the user's real encryption password by testing bounded candidates
+ * against the account's AES-256-GCM verifier profile.
+ */
+export async function detectEncryptionPasswordLeak(
+  message: string,
+  profile: EncryptionVerifierProfile | null | undefined
+): Promise<boolean> {
+  if (!profile || !message || !message.trim()) return false;
+  const candidates = extractPasswordCandidates(message);
+  if (candidates.length === 0) return false;
+
+  for (const candidate of candidates) {
+    const res = await unlockWithPassword(candidate, profile);
+    if (res.ok) {
+      return true;
+    }
+  }
+  return false;
 }

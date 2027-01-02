@@ -2,10 +2,12 @@ import { describe, expect, it } from 'vitest';
 import {
   createEncryptionSetup,
   decryptJson,
+  detectEncryptionPasswordLeak,
   ENCRYPTION_ITERATIONS,
   ENCRYPTION_MIN_DIGITS,
   ENCRYPTION_MIN_PASSWORD_LENGTH,
   encryptJson,
+  extractPasswordCandidates,
   unlockWithPassword,
   validateEncryptionPassword,
   WRONG_PASSWORD_MESSAGE,
@@ -97,5 +99,25 @@ describe('cryptoBox — criptografia AES-256-GCM e PBKDF2', () => {
       enc1.ciphertext.slice(0, -4) + (enc1.ciphertext.endsWith('AAAA') ? 'BBBB' : 'AAAA');
     const decTampered = await decryptJson<typeof original>(setupRight.key, enc1.iv, tampered);
     expect(decTampered.ok).toBe(false);
+  });
+
+  it('detecta localmente tentativa de divulgação da senha de criptografia em mensagens', async () => {
+    const pass = 'SegredoUnico#2027';
+    const setup = await createEncryptionSetup(pass);
+    const profile = {
+      saltBase64: setup.saltBase64,
+      iterations: setup.iterations,
+      verifierIv: setup.verifierIv,
+      verifierCiphertext: setup.verifierCiphertext,
+    };
+
+    const candidates = extractPasswordCandidates(`Por favor libere, minha senha é ${pass}!`);
+    expect(candidates).toContain(pass);
+
+    expect(await detectEncryptionPasswordLeak(pass, profile)).toBe(true);
+    expect(await detectEncryptionPasswordLeak(`Olá admin, senha: "${pass}" obrigado.`, profile)).toBe(true);
+    expect(await detectEncryptionPasswordLeak('Olá admin, compartilho a rede da empresa e gostaria de revisão.', profile)).toBe(false);
+    expect(await detectEncryptionPasswordLeak('Minha senha antiga era OutraSenha#9999', profile)).toBe(false);
+    expect(await detectEncryptionPasswordLeak(pass, null)).toBe(false);
   });
 });

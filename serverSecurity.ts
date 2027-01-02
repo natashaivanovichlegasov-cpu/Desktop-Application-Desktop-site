@@ -1,3 +1,5 @@
+import crypto from 'crypto';
+import net from 'net';
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import helmet from 'helmet';
 import path from 'path';
@@ -250,4 +252,38 @@ export function createRateLimiter(options: RateLimiterOptions): RequestHandler {
 
     next();
   };
+}
+
+export function normalizeClientIp(rawIp: string | undefined | null): string {
+  const trimmed = (rawIp || '').trim();
+  if (!trimmed) return '0.0.0.0';
+  // Strip IPv4-mapped IPv6 prefix (e.g. ::ffff:127.0.0.1)
+  const unmapped = trimmed.replace(/^::ffff:/i, '');
+  if (net.isIP(unmapped) !== 0) {
+    return unmapped.slice(0, 64);
+  }
+  return '0.0.0.0';
+}
+
+export function deriveIpPrefix(ip: string): string {
+  const norm = normalizeClientIp(ip);
+  if (norm.includes('.') && !norm.includes(':')) {
+    const parts = norm.split('.');
+    if (parts.length === 4) {
+      return `${parts[0]}.${parts[1]}.${parts[2]}.0/24`;
+    }
+  }
+  if (norm.includes(':')) {
+    const expanded = norm.split(':').filter((p) => p.length > 0);
+    if (expanded.length >= 4) {
+      return `${expanded.slice(0, 4).join(':')}::/64`;
+    }
+    return `${norm}/64`;
+  }
+  return norm;
+}
+
+export function computeIpHash(ip: string, secret: string): string {
+  const norm = normalizeClientIp(ip);
+  return crypto.createHmac('sha256', secret).update(norm).digest('hex').slice(0, 32);
 }

@@ -8,10 +8,13 @@ import {
   Download,
   Eye,
   EyeOff,
+  FilePlus2,
   FileUp,
+  FlipHorizontal2,
   FolderOpen,
   FolderSync,
   Grid,
+  Grid3x3,
   Hammer,
   Layers,
   Magnet,
@@ -27,8 +30,11 @@ import {
   RefreshCw,
   Replace,
   RotateCcw,
+  RotateCw,
   Save,
+  Scissors,
   Search,
+  ShieldCheck,
   Sparkles,
   Square,
   Star,
@@ -46,33 +52,48 @@ import {
 import {
   DEFAULT_VISGROUPS,
   buildCompileBundleZip,
+  checkMapProblems,
+  clipSolidByWorldPlane,
   cloneEntityWithNewIds,
   cloneSolidWithNewIds,
   collectUsedMaterials,
   computeMapStats,
+  createArchSolids,
   createBrushByShape,
+  createStairsSolids,
   createStarterHammerMap,
+  exportMapToObj,
+  extractEntityConnections,
   fitTextureToSolidFace,
+  flipSolidAxis,
   formatVec3,
   generateCompileScripts,
   getSolidBounds,
+  justifySideTexture,
   makeSolidHollow,
   parseVec3String,
   parseVmf,
   replaceMaterialInMap,
+  rotateSolid90,
   runEnhancedDiagnostics,
   serializeVmf,
   setSolidBounds,
   snapSolidToGrid,
   translateSolid,
   updateSideTextureTransform,
-  type BrushShape,
+  type ClipKeepMode,
   type CompileOptions,
   type CompilePreset,
+  type CordonBounds,
+  type ExtendedBrushShape,
   type HammerMapDocument,
+  type MapProblemItem,
+  type TransformAxis,
+  type UvJustifyMode,
   type Vec3,
   type VisGroupFlags,
   type VmfEntity,
+  type VmfSolid,
 } from '../lib/hammer/vmfEngine';
 import {
   HammerProjectFS,
@@ -83,9 +104,9 @@ import {
   type ParsedVmtMaterial,
 } from '../lib/hammer/vpkReader';
 import { HammerViewport2D } from './HammerViewport2D';
-import { HammerViewport3D, type ViewportDisplayMode } from './HammerViewport3D';
+import { HammerViewport3D, type SkyPreset, type ViewportDisplayMode } from './HammerViewport3D';
 
-type ActiveTool = 'select' | 'block' | 'texture' | 'entity';
+type ActiveTool = 'select' | 'block' | 'texture' | 'entity' | 'clip';
 type InspectorTab = 'textures' | 'models' | 'scene' | 'properties' | 'project' | 'compile';
 type LayoutMode = 'quad' | '3d';
 type TextureFilterScope = 'all' | 'used' | 'favorites';
@@ -105,9 +126,11 @@ const ENTITY_TEMPLATES = [
   'env_cubemap',
 ] as const;
 
-const BRUSH_SHAPES: Array<{ id: BrushShape; label: string }> = [
+const BRUSH_SHAPES: Array<{ id: ExtendedBrushShape; label: string }> = [
   { id: 'box', label: 'Bloco' },
   { id: 'ramp', label: 'Rampa' },
+  { id: 'stairs', label: 'Escada' },
+  { id: 'arch', label: 'Arco' },
   { id: 'cylinder8', label: 'Cil. 8' },
   { id: 'cylinder12', label: 'Cil. 12' },
   { id: 'cylinder16', label: 'Cil. 16' },
@@ -115,6 +138,7 @@ const BRUSH_SHAPES: Array<{ id: BrushShape; label: string }> = [
 
 const GRID_STEPS = [1, 2, 4, 8, 16, 32, 64, 128] as const;
 const MAX_HISTORY = 60;
+const DRAFT_STORAGE_KEY = 'wazzima_hammer_draft_v1';
 
 function sanitizeSafeFileName(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9_-]/g, '_').replace(/^_+|_+$/g, '').slice(0, 64) || 'mapa';
@@ -163,13 +187,29 @@ export function HammerEditorWindow({ onDirtyChange }: HammerEditorWindowProps) {
 
   const [fsRevision, setFsRevision] = useState(0);
   const [activeTool, setActiveTool] = useState<ActiveTool>('select');
-  const [brushShape, setBrushShape] = useState<BrushShape>('box');
+  const [brushShape, setBrushShape] = useState<ExtendedBrushShape>('box');
+  const [clipKeep, setClipKeep] = useState<ClipKeepMode>('both');
   const [entityTemplate, setEntityTemplate] = useState<string>('prop_static');
   const [activeMaterial, setActiveMaterial] = useState<string>('dev/dev_measuregeneric01b');
   const [displayMode, setDisplayMode] = useState<ViewportDisplayMode>('textured');
+  const [skyPreset, setSkyPreset] = useState<SkyPreset>('studio');
+  const [wireOverlay, setWireOverlay] = useState(false);
   const [layoutMode, setLayoutMode] = useState<LayoutMode>('quad');
   const [gridSize, setGridSize] = useState<number>(16);
   const [visGroups, setVisGroups] = useState<VisGroupFlags>(DEFAULT_VISGROUPS);
+  const [cordon, setCordon] = useState<CordonBounds>({
+    enabled: false,
+    min: [-512, -512, -256],
+    max: [512, 512, 256],
+  });
+  const [mapProblems, setMapProblems] = useState<MapProblemItem[] | null>(null);
+  const [hasSavedDraft, setHasSavedDraft] = useState<boolean>(() => {
+    try {
+      return Boolean(window.localStorage.getItem(DRAFT_STORAGE_KEY));
+    } catch {
+      return false;
+    }
+  });
   const [previewLights, setPreviewLights] = useState(false);
   const [showGrid3D, setShowGrid3D] = useState(true);
   const [filterMode, setFilterMode] = useState<TextureFilterMode>('smooth');
@@ -199,6 +239,8 @@ export function HammerEditorWindow({ onDirtyChange }: HammerEditorWindowProps) {
   const [modelQuery, setModelQuery] = useState('');
   const [sceneQuery, setSceneQuery] = useState('');
   const [thumbMap, setThumbMap] = useState<Record<string, { url: string; source: string; size?: string }>>({});
+  const thumbMapRef = useRef(thumbMap);
+  thumbMapRef.current = thumbMap;
   const [inspectedVmt, setInspectedVmt] = useState<ParsedVmtMaterial | null>(null);
   const [inspectedMdl, setInspectedMdl] = useState<ParsedMdlInfo | null>(null);
   const [showScriptPreview, setShowScriptPreview] = useState(false);
@@ -229,6 +271,26 @@ export function HammerEditorWindow({ onDirtyChange }: HammerEditorWindowProps) {
       textureCache.clear();
     };
   }, [textureCache]);
+
+  // Debounced local draft autosave once user has edited the map
+  const draftTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (historyCounts.undo === 0) return;
+    if (draftTimerRef.current !== null) window.clearTimeout(draftTimerRef.current);
+    draftTimerRef.current = window.setTimeout(() => {
+      try {
+        window.localStorage.setItem(
+          DRAFT_STORAGE_KEY,
+          JSON.stringify({ doc, savedAt: Date.now() })
+        );
+      } catch {
+        // Ignore storage quota errors
+      }
+    }, 900);
+    return () => {
+      if (draftTimerRef.current !== null) window.clearTimeout(draftTimerRef.current);
+    };
+  }, [doc, historyCounts.undo]);
 
   const showNotice = useCallback((kind: 'info' | 'ok' | 'warn' | 'err', text: string) => {
     setStatusNotice({ kind, text });
@@ -304,6 +366,7 @@ export function HammerEditorWindow({ onDirtyChange }: HammerEditorWindowProps) {
   }, [projectFs, fsRevision]);
 
   const usedMaterials = useMemo(() => collectUsedMaterials(doc), [doc]);
+  const entityConnections = useMemo(() => extractEntityConnections(doc), [doc]);
 
   const allMaterialItems = useMemo<
     Array<{ name: string; source: AssetSourceKind | 'dev'; hasVmt: boolean; hasVtf: boolean }>
@@ -371,7 +434,7 @@ export function HammerEditorWindow({ onDirtyChange }: HammerEditorWindowProps) {
       for (const item of filteredMaterials.slice(0, 48)) {
         if (cancelled) break;
         const key = normalizeMaterialKey(item.name);
-        if (thumbMap[key]) continue;
+        if (thumbMapRef.current[key]) continue;
         const entry =
           item.source === 'dev'
             ? textureCache.getSyncPlaceholder(key)
@@ -396,7 +459,7 @@ export function HammerEditorWindow({ onDirtyChange }: HammerEditorWindowProps) {
     return () => {
       cancelled = true;
     };
-  }, [inspectorOpen, inspectorTab, filteredMaterials, projectFs, textureCache, fsRevision, thumbMap]);
+  }, [inspectorOpen, inspectorTab, filteredMaterials, projectFs, textureCache, fsRevision]);
 
   // Live project root folder watcher
   const rescanLiveProject = useCallback(
@@ -642,6 +705,30 @@ export function HammerEditorWindow({ onDirtyChange }: HammerEditorWindowProps) {
   const handleCreateBox = useCallback(
     (min: Vec3, max: Vec3) => {
       commitDoc((prev) => {
+        if (brushShape === 'stairs') {
+          const res = createStairsSolids(prev.nextId, min, max, 6, activeMaterial);
+          const last = res.solids[res.solids.length - 1];
+          if (last) setSelectedSolidId(last.id);
+          setSelectedSideId(null);
+          setSelectedEntityId(null);
+          return {
+            ...prev,
+            solids: [...prev.solids, ...res.solids],
+            nextId: res.nextId + 2,
+          };
+        }
+        if (brushShape === 'arch') {
+          const res = createArchSolids(prev.nextId, min, max, 8, 24, 180, activeMaterial);
+          const last = res.solids[res.solids.length - 1];
+          if (last) setSelectedSolidId(last.id);
+          setSelectedSideId(null);
+          setSelectedEntityId(null);
+          return {
+            ...prev,
+            solids: [...prev.solids, ...res.solids],
+            nextId: res.nextId + 2,
+          };
+        }
         const { solid, nextId } = createBrushByShape(
           brushShape,
           prev.nextId,
@@ -665,6 +752,118 @@ export function HammerEditorWindow({ onDirtyChange }: HammerEditorWindowProps) {
     },
     [brushShape, activeMaterial, commitDoc, showNotice]
   );
+
+  const handleRotateSelected = useCallback(
+    (axis: TransformAxis) => {
+      if (selectedSolidId === null) return;
+      commitDoc((prev) => ({
+        ...prev,
+        solids: prev.solids.map((s) =>
+          s.id === selectedSolidId ? rotateSolid90(s, axis) : s
+        ),
+      }));
+      showNotice('info', `Sólido #${selectedSolidId} rotacionado 90° no eixo ${axis.toUpperCase()}.`);
+    },
+    [selectedSolidId, commitDoc, showNotice]
+  );
+
+  const handleFlipSelected = useCallback(
+    (axis: TransformAxis) => {
+      if (selectedSolidId === null) return;
+      commitDoc((prev) => ({
+        ...prev,
+        solids: prev.solids.map((s) =>
+          s.id === selectedSolidId ? flipSolidAxis(s, axis) : s
+        ),
+      }));
+      showNotice('info', `Sólido #${selectedSolidId} espelhado no eixo ${axis.toUpperCase()}.`);
+    },
+    [selectedSolidId, commitDoc, showNotice]
+  );
+
+  const handleClipLine = useCallback(
+    (point: Vec3, normal: Vec3) => {
+      let clippedCount = 0;
+      let producedCount = 0;
+      commitDoc((prev) => {
+        let nextId = prev.nextId;
+        const targetSolids =
+          selectedSolidId !== null
+            ? prev.solids.filter((s) => s.id === selectedSolidId)
+            : prev.solids;
+        const targetIds = new Set(targetSolids.map((s) => s.id));
+        const nextSolids: VmfSolid[] = [];
+        let lastCreatedId: number | null = null;
+        for (const s of prev.solids) {
+          if (!targetIds.has(s.id)) {
+            nextSolids.push(s);
+            continue;
+          }
+          const res = clipSolidByWorldPlane(s, point, normal, clipKeep, activeMaterial, nextId);
+          nextId = res.nextId;
+          if (res.solids.length !== 1 || res.solids[0].id !== s.id) {
+            clippedCount++;
+            producedCount += res.solids.length;
+            if (res.solids.length > 0) lastCreatedId = res.solids[0].id;
+          }
+          nextSolids.push(...res.solids);
+        }
+        if (lastCreatedId !== null) setSelectedSolidId(lastCreatedId);
+        return { ...prev, solids: nextSolids, nextId };
+      });
+      if (clippedCount > 0) {
+        showNotice('ok', `Corte aplicado: ${clippedCount} sólido(s) → ${producedCount} parte(s) (${clipKeep}).`);
+      } else {
+        showNotice('info', 'O plano de corte não interceptou o sólido selecionado.');
+      }
+    },
+    [selectedSolidId, clipKeep, activeMaterial, commitDoc, showNotice]
+  );
+
+  const handleNewMap = useCallback(() => {
+    undoStackRef.current = [];
+    redoStackRef.current = [];
+    syncHistoryCounts();
+    setDoc(createStarterHammerMap());
+    setSelectedSolidId(null);
+    setSelectedSideId(null);
+    setSelectedEntityId(null);
+    setMapProblems(null);
+    try {
+      window.localStorage.removeItem(DRAFT_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    setHasSavedDraft(false);
+    onDirtyChange?.(false);
+    showNotice('info', 'Novo mapa inicial criado.');
+  }, [syncHistoryCounts, onDirtyChange, showNotice]);
+
+  const handleRestoreDraft = useCallback(() => {
+    try {
+      const raw = window.localStorage.getItem(DRAFT_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as { doc?: HammerMapDocument };
+      if (!parsed.doc || !Array.isArray(parsed.doc.solids) || !Array.isArray(parsed.doc.entities)) {
+        return;
+      }
+      setDoc(parsed.doc);
+      setHasSavedDraft(false);
+      onDirtyChange?.(true);
+      showNotice('ok', `Rascunho "${parsed.doc.mapName}" restaurado com sucesso.`);
+    } catch {
+      showNotice('warn', 'Não foi possível restaurar o rascunho local.');
+    }
+  }, [onDirtyChange, showNotice]);
+
+  const handleDismissDraft = useCallback(() => {
+    try {
+      window.localStorage.removeItem(DRAFT_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    setHasSavedDraft(false);
+  }, []);
 
   const handlePlaceEntity = useCallback(
     (origin: Vec3, overrideClass?: string, extraProps?: Record<string, string>) => {
@@ -926,6 +1125,79 @@ export function HammerEditorWindow({ onDirtyChange }: HammerEditorWindowProps) {
     showNotice('ok', 'Textura ajustada (Fit) à face selecionada.');
   }, [selectedSolidId, selectedSideId, textureCache, commitDoc, showNotice]);
 
+  const handleJustifyFace = useCallback(
+    (align: UvJustifyMode) => {
+      if (selectedSolidId === null) return;
+      const solid = docRef.current.solids.find((s) => s.id === selectedSolidId);
+      if (!solid) return;
+      const targetSides =
+        selectedSideId !== null ? [selectedSideId] : solid.sides.map((s) => s.id);
+      commitDoc((prev) => ({
+        ...prev,
+        solids: prev.solids.map((s) => {
+          if (s.id !== selectedSolidId) return s;
+          let updated = s;
+          for (const sid of targetSides) {
+            const matName = updated.sides.find((sd) => sd.id === sid)?.material || '';
+            const cached = textureCache.getCachedEntry(matName);
+            updated = justifySideTexture(
+              updated,
+              sid,
+              align,
+              cached?.width || 256,
+              cached?.height || 256
+            );
+          }
+          return updated;
+        }),
+      }));
+      showNotice('info', `Alinhamento UV aplicado (${align.toUpperCase()}).`);
+    },
+    [selectedSolidId, selectedSideId, textureCache, commitDoc, showNotice]
+  );
+
+  const handleFitCordonToMap = useCallback(() => {
+    const solids = docRef.current.solids;
+    if (solids.length === 0) return;
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    for (const s of solids) {
+      const b = getSolidBounds(s);
+      if (b.min[0] < minX) minX = b.min[0];
+      if (b.min[1] < minY) minY = b.min[1];
+      if (b.min[2] < minZ) minZ = b.min[2];
+      if (b.max[0] > maxX) maxX = b.max[0];
+      if (b.max[1] > maxY) maxY = b.max[1];
+      if (b.max[2] > maxZ) maxZ = b.max[2];
+    }
+    const pad = 64;
+    setCordon({
+      enabled: true,
+      min: [Math.round(minX - pad), Math.round(minY - pad), Math.round(minZ - pad)],
+      max: [Math.round(maxX + pad), Math.round(maxY + pad), Math.round(maxZ + pad)],
+    });
+    showNotice('ok', 'Cordon Bounds ajustado e ativado ao redor do mapa.');
+  }, [showNotice]);
+
+  const handleCheckProblems = useCallback(() => {
+    const problems = checkMapProblems(docRef.current);
+    setMapProblems(problems);
+    setInspectorOpen(true);
+    setInspectorTab('compile');
+    if (problems.length === 0) {
+      showNotice('ok', 'Nenhum problema estrutural encontrado (Alt+P).');
+    } else {
+      showNotice('warn', `${problems.length} problema(s) detectado(s) no mapa (Alt+P).`);
+    }
+  }, [showNotice]);
+
+  const handleExportObj = useCallback(() => {
+    const safeName = sanitizeSafeFileName(docRef.current.mapName);
+    const objText = exportMapToObj(docRef.current);
+    triggerDownload(objText, `${safeName}.obj`, 'text/plain;charset=utf-8');
+    showNotice('ok', `Malha 3D "${safeName}.obj" exportada (compatível com Blender).`);
+  }, [showNotice]);
+
   const handleReplaceMaterial = useCallback(() => {
     if (!replaceFrom.trim() || !replaceTo.trim()) {
       showNotice('warn', 'Informe a textura de origem e a textura de destino.');
@@ -1013,11 +1285,30 @@ export function HammerEditorWindow({ onDirtyChange }: HammerEditorWindowProps) {
         setActiveTool('texture');
       } else if (e.key === '4') {
         setActiveTool('entity');
+      } else if (e.key === '5') {
+        setActiveTool('clip');
+      } else if (e.altKey && e.key.toLowerCase() === 'p') {
+        e.preventDefault();
+        handleCheckProblems();
+      } else if (e.key.toLowerCase() === 'r' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (selectedSolidId !== null) {
+          e.preventDefault();
+          handleRotateSelected('z');
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleUndo, handleRedo, handleDuplicateSelected, handleDeleteSelected, selectedSolidId, selectedEntityId]);
+  }, [
+    handleUndo,
+    handleRedo,
+    handleDuplicateSelected,
+    handleDeleteSelected,
+    handleCheckProblems,
+    handleRotateSelected,
+    selectedSolidId,
+    selectedEntityId,
+  ]);
 
   const handleSaveVmf = async () => {
     const safeName = sanitizeSafeFileName(doc.mapName);
@@ -1141,6 +1432,16 @@ export function HammerEditorWindow({ onDirtyChange }: HammerEditorWindowProps) {
 
         <button
           type="button"
+          onClick={handleNewMap}
+          className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-medium hover:bg-slate-700"
+          title="Novo mapa vazio"
+        >
+          <FilePlus2 className="h-3.5 w-3.5 text-slate-300" />
+          Novo
+        </button>
+
+        <button
+          type="button"
           onClick={() => mapInputRef.current?.click()}
           className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-medium hover:bg-slate-700"
           title="Abrir .vmf ou .bsp (auto-descompila e importa pakfile)"
@@ -1239,6 +1540,32 @@ export function HammerEditorWindow({ onDirtyChange }: HammerEditorWindowProps) {
 
           <button
             type="button"
+            onClick={() => setWireOverlay((v) => !v)}
+            className={`rounded border p-1 transition-colors ${
+              wireOverlay
+                ? 'border-sky-400 bg-sky-950/70 text-sky-300'
+                : 'border-slate-700 bg-slate-800 text-slate-400 hover:bg-slate-700'
+            }`}
+            title="Sobreposição de arestas (Wireframe Overlay) no 3D"
+          >
+            <Grid3x3 className="h-3.5 w-3.5" />
+          </button>
+
+          <select
+            value={skyPreset}
+            onChange={(e) => setSkyPreset(e.target.value as SkyPreset)}
+            aria-label="Ambiente de céu 3D"
+            title="Iluminação e céu do viewport 3D"
+            className="rounded border border-slate-700 bg-slate-900 px-1 py-0.5 text-[10px] text-slate-200 focus:outline-none"
+          >
+            <option value="studio">Estúdio</option>
+            <option value="day">Dia</option>
+            <option value="sunset">Pôr do Sol</option>
+            <option value="night">Noite</option>
+          </select>
+
+          <button
+            type="button"
             onClick={toggleFilterMode}
             className="rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 font-mono-wiki text-[10px] text-slate-200 hover:bg-slate-700"
             title="Alternar filtragem de textura: Suave vs Pixelado"
@@ -1316,13 +1643,36 @@ export function HammerEditorWindow({ onDirtyChange }: HammerEditorWindowProps) {
         </div>
       </div>
 
-      {/* Contextual Tool Options Strip (Block shape or Entity class) */}
-      {(activeTool === 'block' || activeTool === 'entity') && (
+      {/* Local Draft Recovery Banner */}
+      {hasSavedDraft && (
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-sky-800/70 bg-sky-950/60 px-3 py-1 text-[11px] text-sky-100">
+          <span>Rascunho automático salvo localmente encontrado. Deseja restaurá-lo?</span>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={handleRestoreDraft}
+              className="rounded bg-sky-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-sky-500"
+            >
+              Restaurar Rascunho
+            </button>
+            <button
+              type="button"
+              onClick={handleDismissDraft}
+              className="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] text-slate-300 hover:bg-slate-800"
+            >
+              Descartar
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Contextual Tool Options Strip (Block shape, Entity class, or Clip mode) */}
+      {(activeTool === 'block' || activeTool === 'entity' || activeTool === 'clip') && (
         <div className="flex shrink-0 items-center gap-2 border-b border-amber-900/50 bg-amber-950/35 px-3 py-1 text-[11px]">
           {activeTool === 'block' ? (
             <>
               <span className="font-semibold text-amber-200">Forma do Brush:</span>
-              <div className="flex items-center gap-1">
+              <div className="flex flex-wrap items-center gap-1">
                 {BRUSH_SHAPES.map((s) => (
                   <button
                     key={s.id}
@@ -1340,6 +1690,35 @@ export function HammerEditorWindow({ onDirtyChange }: HammerEditorWindowProps) {
               </div>
               <span className="ml-auto text-[10px] text-amber-200/80">
                 Arraste em qualquer vista 2D para criar
+              </span>
+            </>
+          ) : activeTool === 'clip' ? (
+            <>
+              <span className="font-semibold text-rose-200">Modo de Corte (Clip):</span>
+              <div className="flex items-center gap-1">
+                {(
+                  [
+                    ['both', 'Ambos'],
+                    ['front', 'Frente'],
+                    ['back', 'Trás'],
+                  ] as Array<[ClipKeepMode, string]>
+                ).map(([mode, label]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => setClipKeep(mode)}
+                    className={`rounded px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                      clipKeep === mode
+                        ? 'bg-rose-600 text-white'
+                        : 'bg-slate-900/80 text-slate-300 hover:bg-slate-800'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <span className="ml-auto text-[10px] text-rose-200/80">
+                Arraste uma linha em qualquer vista 2D para fatiar o sólido
               </span>
             </>
           ) : (
@@ -1444,9 +1823,30 @@ export function HammerEditorWindow({ onDirtyChange }: HammerEditorWindowProps) {
           >
             <Sparkles className="h-4 w-4" />
           </button>
+          <button
+            type="button"
+            onClick={() => setActiveTool('clip')}
+            title="Cortar sólido (Clipping Tool) nas vistas 2D (5)"
+            className={`rounded p-2 transition-colors ${
+              activeTool === 'clip'
+                ? 'bg-rose-600 text-white'
+                : 'text-slate-400 hover:bg-slate-800 hover:text-slate-100'
+            }`}
+          >
+            <Scissors className="h-4 w-4" />
+          </button>
 
           <div className="my-1 h-px w-6 bg-slate-800" />
 
+          <button
+            type="button"
+            onClick={() => handleRotateSelected('z')}
+            disabled={selectedSolidId === null}
+            title="Girar sólido 90° em Z (R)"
+            className="rounded p-2 text-sky-300 transition-colors hover:bg-slate-800 disabled:opacity-30"
+          >
+            <RotateCw className="h-4 w-4" />
+          </button>
           <button
             type="button"
             onClick={handleDuplicateSelected}
@@ -1494,6 +1894,9 @@ export function HammerEditorWindow({ onDirtyChange }: HammerEditorWindowProps) {
               textureCache={textureCache}
               fsRevision={fsRevision}
               displayMode={displayMode}
+              skyPreset={skyPreset}
+              wireOverlay={wireOverlay}
+              cordon={cordon}
               visGroups={visGroups}
               previewLights={previewLights}
               showGrid={showGrid3D}
@@ -1525,6 +1928,9 @@ export function HammerEditorWindow({ onDirtyChange }: HammerEditorWindowProps) {
                 textureCache={textureCache}
                 fsRevision={fsRevision}
                 displayMode={displayMode}
+                skyPreset={skyPreset}
+                wireOverlay={wireOverlay}
+                cordon={cordon}
                 visGroups={visGroups}
                 previewLights={previewLights}
                 showGrid={showGrid3D}
@@ -1557,6 +1963,7 @@ export function HammerEditorWindow({ onDirtyChange }: HammerEditorWindowProps) {
                   activeTool={activeTool}
                   brushShape={brushShape}
                   visGroups={visGroups}
+                  cordon={cordon}
                   selectedSolidId={selectedSolidId}
                   selectedEntityId={selectedEntityId}
                   onSelectSolid={(id) => {
@@ -1577,6 +1984,7 @@ export function HammerEditorWindow({ onDirtyChange }: HammerEditorWindowProps) {
                   onMoveEntity={handleMoveEntity}
                   onCreateBox={handleCreateBox}
                   onPlaceEntity={(origin) => handlePlaceEntity(origin)}
+                  onClipLine={handleClipLine}
                 />
               ))}
             </div>
@@ -1822,6 +2230,30 @@ export function HammerEditorWindow({ onDirtyChange }: HammerEditorWindowProps) {
                           />
                         </label>
                       </div>
+                      <div className="space-y-1 border-t border-slate-800 pt-1.5">
+                        <div className="text-[9px] text-slate-400">Alinhar (Justify UV):</div>
+                        <div className="grid grid-cols-5 gap-1 font-mono-wiki text-[9px]">
+                          {(
+                            [
+                              ['left', 'L', 'Esquerda'],
+                              ['right', 'R', 'Direita'],
+                              ['top', 'T', 'Topo'],
+                              ['bottom', 'B', 'Base'],
+                              ['center', 'C', 'Centro'],
+                            ] as Array<[UvJustifyMode, string, string]>
+                          ).map(([mode, abbr, label]) => (
+                            <button
+                              key={mode}
+                              type="button"
+                              title={`Justificar: ${label}`}
+                              onClick={() => handleJustifyFace(mode)}
+                              className="rounded border border-slate-700 bg-slate-900 py-0.5 text-slate-200 hover:border-sky-500 hover:text-sky-200"
+                            >
+                              {abbr}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
                     </div>
                   )}
 
@@ -1980,6 +2412,36 @@ export function HammerEditorWindow({ onDirtyChange }: HammerEditorWindowProps) {
                     </div>
                   </div>
 
+                  {/* Cordon Bounds & Entity I/O summary */}
+                  <div className="space-y-1.5 rounded border border-amber-900/50 bg-slate-950 p-2 text-[10px]">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-amber-300">Cordon Bounds</span>
+                      <span className="rounded bg-violet-950/70 px-1.5 py-0.5 font-mono-wiki text-[9px] text-violet-300">
+                        {entityConnections.length} link(s) I/O
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setCordon((c) => ({ ...c, enabled: !c.enabled }))}
+                        className={`rounded border px-2 py-1 text-[10px] font-medium ${
+                          cordon.enabled
+                            ? 'border-amber-400 bg-amber-950/60 text-amber-200'
+                            : 'border-slate-700 bg-slate-900 text-slate-400 hover:bg-slate-800'
+                        }`}
+                      >
+                        {cordon.enabled ? 'Ativo' : 'Ativar'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleFitCordonToMap}
+                        className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[10px] text-slate-200 hover:bg-slate-800"
+                      >
+                        Ajustar ao Mapa
+                      </button>
+                    </div>
+                  </div>
+
                   {/* Scene Outliner */}
                   <div className="space-y-1.5">
                     <div className="relative">
@@ -2108,6 +2570,36 @@ export function HammerEditorWindow({ onDirtyChange }: HammerEditorWindowProps) {
                         >
                           Duplicar
                         </button>
+                      </div>
+
+                      <div className="space-y-1 border-t border-slate-800 pt-2 text-[10px]">
+                        <div className="text-slate-400">Girar 90° / Espelhar:</div>
+                        <div className="grid grid-cols-6 gap-1 font-mono-wiki text-[9px]">
+                          {(['z', 'x', 'y'] as TransformAxis[]).map((ax) => (
+                            <button
+                              key={`rot-${ax}`}
+                              type="button"
+                              onClick={() => handleRotateSelected(ax)}
+                              title={`Girar 90° no eixo ${ax.toUpperCase()}`}
+                              className="inline-flex items-center justify-center gap-0.5 rounded border border-slate-700 bg-slate-900 py-1 text-sky-300 hover:border-sky-500"
+                            >
+                              <RotateCw className="h-2.5 w-2.5" />
+                              {ax.toUpperCase()}
+                            </button>
+                          ))}
+                          {(['x', 'y', 'z'] as TransformAxis[]).map((ax) => (
+                            <button
+                              key={`flip-${ax}`}
+                              type="button"
+                              onClick={() => handleFlipSelected(ax)}
+                              title={`Espelhar no eixo ${ax.toUpperCase()}`}
+                              className="inline-flex items-center justify-center gap-0.5 rounded border border-slate-700 bg-slate-900 py-1 text-emerald-300 hover:border-emerald-500"
+                            >
+                              <FlipHorizontal2 className="h-2.5 w-2.5" />
+                              {ax.toUpperCase()}
+                            </button>
+                          ))}
+                        </div>
                       </div>
 
                       <div className="space-y-1 border-t border-slate-800 pt-2 text-[10px]">
@@ -2420,6 +2912,56 @@ export function HammerEditorWindow({ onDirtyChange }: HammerEditorWindowProps) {
                     ))}
                   </div>
 
+                  {/* Check for Problems (Alt+P) */}
+                  <div className="space-y-1.5 rounded border border-slate-800 bg-slate-950 p-2 text-[10px]">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-sky-300">Verificar Problemas (Alt+P)</span>
+                      <button
+                        type="button"
+                        onClick={handleCheckProblems}
+                        className="inline-flex items-center gap-1 rounded border border-sky-700 bg-sky-950 px-1.5 py-0.5 text-[9px] font-semibold text-sky-200 hover:bg-sky-900"
+                      >
+                        <ShieldCheck className="h-3 w-3" />
+                        Analisar
+                      </button>
+                    </div>
+                    {mapProblems && (
+                      mapProblems.length === 0 ? (
+                        <div className="rounded border border-emerald-800 bg-emerald-950/40 px-2 py-1 text-emerald-200">
+                          Mapa validado: nenhum erro estrutural encontrado.
+                        </div>
+                      ) : (
+                        <div className="max-h-36 space-y-1 overflow-y-auto">
+                          {mapProblems.map((p, idx) => (
+                            <button
+                              key={idx}
+                              type="button"
+                              onClick={() => {
+                                if (p.solidId !== undefined) {
+                                  setSelectedSolidId(p.solidId);
+                                  setSelectedEntityId(null);
+                                  setFrameSelSignal((n) => n + 1);
+                                } else if (p.entityId !== undefined) {
+                                  setSelectedEntityId(p.entityId);
+                                  setSelectedSolidId(null);
+                                  setFrameSelSignal((n) => n + 1);
+                                }
+                              }}
+                              className={`block w-full rounded border px-2 py-1 text-left ${
+                                p.severity === 'error'
+                                  ? 'border-rose-800 bg-rose-950/50 text-rose-200'
+                                  : 'border-amber-800 bg-amber-950/40 text-amber-200'
+                              }`}
+                            >
+                              <div className="font-semibold">{p.title}</div>
+                              <div className="text-[9px] opacity-85">{p.detail}</div>
+                            </button>
+                          ))}
+                        </div>
+                      )
+                    )}
+                  </div>
+
                   {/* VBSP/VVIS/VRAD Settings */}
                   <div className="space-y-2 rounded border border-slate-800 bg-slate-950 p-2.5 text-[10px]">
                     <div className="flex items-center justify-between">
@@ -2549,6 +3091,14 @@ export function HammerEditorWindow({ onDirtyChange }: HammerEditorWindowProps) {
                         Baixar .sh
                       </button>
                     </div>
+                    <button
+                      type="button"
+                      onClick={handleExportObj}
+                      className="inline-flex w-full items-center justify-center gap-1.5 rounded border border-cyan-700/70 bg-cyan-950/50 px-3 py-1.5 text-[10px] font-semibold text-cyan-200 hover:bg-cyan-900/60"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      Exportar .obj (Blender)
+                    </button>
                   </div>
                 </div>
               )}

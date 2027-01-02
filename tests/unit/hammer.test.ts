@@ -2,19 +2,28 @@ import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_VISGROUPS,
   buildSolidFaces,
+  checkMapProblems,
+  clipSolidByWorldPlane,
   cloneSolidWithNewIds,
   computeMapStats,
+  createArchSolids,
   createBoxSolid,
   createCylinderSolid,
+  createStairsSolids,
   createStarterHammerMap,
+  exportMapToObj,
+  extractEntityConnections,
   fitTextureToSolidFace,
+  flipSolidAxis,
   generateCompileScripts,
   getSolidBounds,
   isMaterialVisible,
+  justifySideTexture,
   makeSolidHollow,
   parseSourceLightColor,
   parseVmf,
   replaceMaterialInMap,
+  rotateSolid90,
   runEnhancedDiagnostics,
   runHammerDiagnostics,
   serializeVmf,
@@ -255,5 +264,86 @@ describe('Valve Hammer parsers & VMF engine', () => {
     const fs = new HammerProjectFS();
     const diags = runEnhancedDiagnostics(leakingMap, fs);
     expect(diags.some((d) => d.severity === 'error' && d.title.includes('leak'))).toBe(true);
+  });
+
+  it('rotates solids 90 degrees and flips axes while keeping valid outward convex faces', () => {
+    const box = createBoxSolid(20, [0, 0, 0], [128, 64, 32], 'dev/dev_concrete', 21);
+    const rotatedZ = rotateSolid90(box, 'z');
+    const rb = getSolidBounds(rotatedZ);
+    expect(Math.round(rb.size[0])).toBe(64);
+    expect(Math.round(rb.size[1])).toBe(128);
+    expect(Math.round(rb.size[2])).toBe(32);
+    expect(buildSolidFaces(rotatedZ, 256)).toHaveLength(6);
+
+    const flippedX = flipSolidAxis(box, 'x');
+    const fb = getSolidBounds(flippedX);
+    expect(Math.round(fb.size[0])).toBe(128);
+    expect(buildSolidFaces(flippedX, 256)).toHaveLength(6);
+  });
+
+  it('clips convex solids into front, back, or both valid halves', () => {
+    const box = createBoxSolid(30, [0, 0, 0], [128, 64, 64], 'dev/dev_brick', 31);
+    const both = clipSolidByWorldPlane(box, [64, 0, 0], [1, 0, 0], 'both', 'dev/dev_measuregeneric01b', 100);
+    expect(both.solids).toHaveLength(2);
+    for (const part of both.solids) {
+      expect(buildSolidFaces(part, 256).length).toBeGreaterThanOrEqual(6);
+    }
+
+    const frontOnly = clipSolidByWorldPlane(box, [64, 0, 0], [1, 0, 0], 'front', 'dev/dev_measuregeneric01b', 200);
+    expect(frontOnly.solids).toHaveLength(1);
+    expect(Math.round(getSolidBounds(frontOnly.solids[0]).min[0])).toBe(64);
+
+    const backOnly = clipSolidByWorldPlane(box, [64, 0, 0], [1, 0, 0], 'back', 'dev/dev_measuregeneric01b', 300);
+    expect(backOnly.solids).toHaveLength(1);
+    expect(Math.round(getSolidBounds(backOnly.solids[0]).max[0])).toBe(64);
+  });
+
+  it('generates multi-step stairs and convex curved arch brush assemblies', () => {
+    const stairs = createStairsSolids(10, [0, 0, 0], [96, 160, 80], 5, 'dev/dev_concrete');
+    expect(stairs.solids).toHaveLength(5);
+    for (const step of stairs.solids) {
+      expect(buildSolidFaces(step, 256)).toHaveLength(6);
+    }
+
+    const arch = createArchSolids(100, [-128, 0, 0], [128, 32, 128], 6, 24, 180, 'dev/dev_brick');
+    expect(arch.solids).toHaveLength(6);
+    for (const wedge of arch.solids) {
+      expect(buildSolidFaces(wedge, 256).length).toBeGreaterThanOrEqual(5);
+    }
+  });
+
+  it('justifies face UVs, extracts entity target links, checks map problems, and exports Wavefront OBJ', () => {
+    const box = createBoxSolid(1, [0, 0, 0], [128, 128, 64], 'dev/dev_concrete', 2);
+    const leftAligned = justifySideTexture(box, 2, 'left', 256, 256);
+    const centered = justifySideTexture(box, 2, 'center', 256, 256);
+    expect(leftAligned.sides[0].uaxis.offset).not.toBe(centered.sides[0].uaxis.offset);
+
+    const starter = createStarterHammerMap();
+    expect(checkMapProblems(starter)).toEqual([]);
+
+    const brokenMap = {
+      ...starter,
+      solids: [
+        ...starter.solids,
+        { id: starter.solids[0].id, sides: starter.solids[0].sides.slice(0, 2) },
+      ],
+      entities: [
+        ...starter.entities,
+        { id: 801, classname: 'trigger_multiple', properties: { origin: '0 0 16', target: 'porta_a' } },
+        { id: 802, classname: 'func_door', properties: { origin: '128 0 16', targetname: 'porta_a' } },
+      ],
+    };
+    const links = extractEntityConnections(brokenMap);
+    expect(links).toHaveLength(1);
+    expect(links[0].label).toBe('porta_a');
+
+    const problems = checkMapProblems(brokenMap);
+    expect(problems.some((p) => p.title.includes('duplicado'))).toBe(true);
+    expect(problems.some((p) => p.title.includes('degenerado'))).toBe(true);
+
+    const obj = exportMapToObj(starter);
+    expect(obj).toContain('# Exported from Valve Hammer Online');
+    expect(obj).toContain('v ');
+    expect(obj).toContain('f ');
   });
 });

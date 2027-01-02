@@ -21,6 +21,7 @@ import {
   Radio,
   Settings,
   Shapes,
+  ShieldCheck,
   Sigma,
   Terminal,
 } from 'lucide-react';
@@ -76,6 +77,8 @@ export function renderShortcutIcon(icon: ShortcutIconName, className = 'h-5 w-5'
       return <Settings className={`${className} text-slate-300`} />;
     case 'database':
       return <Database className={`${className} text-sky-400`} />;
+    case 'shield':
+      return <ShieldCheck className={`${className} text-amber-400`} />;
   }
 }
 
@@ -131,5 +134,7 @@ export function renderWindowIcon(kind: WindowKind, className = 'h-3.5 w-3.5') {
       return <Settings className={`${className} text-slate-400`} />;
     case 'cloudsync':
       return <Database className={`${className} text-sky-500`} />;
+    case 'adminpanel':
+      return <ShieldCheck className={`${className} text-amber-500`} />;
   }
 }

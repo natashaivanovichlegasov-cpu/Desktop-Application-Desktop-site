@@ -1,13 +1,17 @@
+import crypto from 'crypto';
 import express from 'express';
 import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { createServer as createViteServer, type ViteDevServer } from 'vite';
 import {
+  computeIpHash,
   createHelmetMiddleware,
   createRateLimiter,
+  deriveIpPrefix,
   isInsideRoot,
   isSafeMusicRelPath,
+  normalizeClientIp,
   parseDicionarioAbertoXml,
   permissionsPolicyMiddleware,
   type DictApiEntry,
@@ -81,8 +85,35 @@ async function start() {
     maxRequests: 60,
   });
 
+  const clientIpRateLimit = createRateLimiter({
+    windowMs: 60 * 1000,
+    maxRequests: 30,
+  });
+
+  // Session IP hash secret: use configured env var or ephemeral in-memory random bytes
+  const ipHashSecret =
+    (process.env.IP_HASH_SECRET && process.env.IP_HASH_SECRET.trim()) ||
+    crypto.randomBytes(32).toString('hex');
+
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'wazzima-desktop' });
+  });
+
+  app.get('/api/client-ip', clientIpRateLimit, (req, res) => {
+    const rawIp = req.ip || req.socket?.remoteAddress || '0.0.0.0';
+    const ip = normalizeClientIp(rawIp);
+    const ipPrefix = deriveIpPrefix(ip);
+    const ipHash = computeIpHash(ip, ipHashSecret);
+    const rawUa = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : 'Navegador Web';
+    const userAgent = rawUa.replace(/[\r\n\0]/g, ' ').trim().slice(0, 260);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ip,
+      ipPrefix,
+      ipHash,
+      userAgent,
+      serverTime: new Date().toISOString(),
+    });
   });
 
   app.get('/api/music', (_req, res) => {

@@ -68,6 +68,11 @@ const APP_ALIASES: Record<string, WindowKind> = {
   firebase: 'cloudsync',
   chronus: 'cloudsync',
   db: 'cloudsync',
+  admin: 'adminpanel',
+  burocrata: 'adminpanel',
+  checkuser: 'adminpanel',
+  usuarios: 'adminpanel',
+  adminpanel: 'adminpanel',
 };
 
 const INITIAL_LINES: LogLine[] = [

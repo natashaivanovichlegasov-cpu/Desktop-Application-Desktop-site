@@ -27,6 +27,35 @@ service cloud.firestore {
       return isVerifiedUser() && request.auth.uid == userId;
     }
 
+    // Protected Bootstrap Bureaucrats — strictly require email_verified == true
+    function isBootstrapBureaucratEmail(email) {
+      return email is string && email.lower() in [
+        'natashaivanovichlegasov@gmail.com',
+        'pedrohenriquecardonaperes@gmail.com'
+      ];
+    }
+
+    function isBootstrapBureaucrat() {
+      return isVerifiedUser()
+        && isBootstrapBureaucratEmail(request.auth.token.email);
+    }
+
+    function getCallerRole() {
+      return isBootstrapBureaucrat()
+        ? 'bureaucrat'
+        : (exists(/databases/$(database)/documents/userDirectory/$(request.auth.uid))
+            ? get(/databases/$(database)/documents/userDirectory/$(request.auth.uid)).data.role
+            : 'user');
+    }
+
+    function isBureaucrat() {
+      return isVerifiedUser() && (isBootstrapBureaucrat() || getCallerRole() == 'bureaucrat');
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (isBureaucrat() || getCallerRole() == 'admin');
+    }
+
     function isValidOwnerField(data, userId) {
       return data.ownerId is string
         && data.ownerId.size() >= 1
@@ -126,6 +155,133 @@ service cloud.firestore {
             && data.payloadJson is string && data.payloadJson.size() <= 700000)
         );
     }
+
+    function isValidUserDirectoryEntry(data, userId) {
+      return data.uid is string
+        && data.uid.size() >= 1
+        && data.uid.size() <= 128
+        && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.uid == userId
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
+        && data.role is string && data.role in ['user', 'admin', 'bureaucrat']
+        && data.status is string && data.status in ['active', 'suspended', 'blocked']
+        && (!('blockSource' in data) || (data.blockSource is string && data.blockSource in ['none', 'manual', 'auto_sockpuppet', 'auto_password_leak']))
+        && (!('autoBlockScore' in data) || (data.autoBlockScore is int && data.autoBlockScore >= 0 && data.autoBlockScore <= 100))
+        && (!('autoBlockMatchedUid' in data) || (data.autoBlockMatchedUid is string && data.autoBlockMatchedUid.size() <= 128))
+        && (!('sockpuppetExempt' in data) || data.sockpuppetExempt is bool)
+        && (!('blockReason' in data) || (data.blockReason is string && data.blockReason.size() <= 300))
+        && (!('blockedBy' in data) || (data.blockedBy is string && data.blockedBy.size() <= 128))
+        && (!('riskNote' in data) || (data.riskNote is string && data.riskNote.size() <= 400))
+        && (!('lastIp' in data) || (data.lastIp is string && data.lastIp.size() <= 64))
+        && (!('lastIpPrefix' in data) || (data.lastIpPrefix is string && data.lastIpPrefix.size() <= 64))
+        && (!('lastIpHash' in data) || (data.lastIpHash is string && data.lastIpHash.size() <= 128))
+        && (!('lastDeviceHash' in data) || (data.lastDeviceHash is string && data.lastDeviceHash.size() <= 128))
+        && (!('lastUserAgent' in data) || (data.lastUserAgent is string && data.lastUserAgent.size() <= 260))
+        && data.loginCount is int && data.loginCount >= 1 && data.loginCount <= 10000000
+        && data.firstSeenAt is timestamp
+        && data.lastSeenAt is timestamp
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAutoSockpuppetBlockPayload(data) {
+      return data.status == 'blocked'
+        && 'blockSource' in data && data.blockSource == 'auto_sockpuppet'
+        && 'autoBlockScore' in data && data.autoBlockScore is int && data.autoBlockScore >= 50 && data.autoBlockScore <= 100
+        && 'blockReason' in data && data.blockReason is string && data.blockReason.size() >= 1 && data.blockReason.size() <= 300
+        && 'blockedBy' in data && data.blockedBy == 'sistema-antifantoche';
+    }
+
+    function isValidAutoPasswordLeakBlockPayload(data) {
+      return data.status == 'blocked'
+        && 'blockSource' in data && data.blockSource == 'auto_password_leak'
+        && 'blockReason' in data && data.blockReason is string && data.blockReason.size() >= 1 && data.blockReason.size() <= 300
+        && 'blockedBy' in data && data.blockedBy == 'sistema-antivazamento';
+    }
+
+    function isValidUserSessionLog(data, sessionId) {
+      return data.sessionId is string
+        && data.sessionId.size() >= 1
+        && data.sessionId.size() <= 128
+        && data.sessionId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.sessionId == sessionId
+        && data.uid is string
+        && data.uid.size() >= 1
+        && data.uid.size() <= 128
+        && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.ip is string && data.ip.size() <= 64
+        && data.ipPrefix is string && data.ipPrefix.size() <= 64
+        && data.ipHash is string && data.ipHash.size() <= 128
+        && data.deviceHash is string && data.deviceHash.size() <= 128
+        && data.userAgent is string && data.userAgent.size() <= 260
+        && (!('screenSig' in data) || (data.screenSig is string && data.screenSig.size() <= 64))
+        && (!('timezone' in data) || (data.timezone is string && data.timezone.size() <= 64))
+        && (!('language' in data) || (data.language is string && data.language.size() <= 32))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidIpFlagEntry(data) {
+      return data.ipOrPrefix is string && data.ipOrPrefix.size() >= 3 && data.ipOrPrefix.size() <= 64
+        && data.status is string && data.status in ['watch', 'flagged', 'blocked']
+        && data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 300
+        && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128 && data.createdBy.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.createdByEmail is string && data.createdByEmail.size() >= 3 && data.createdByEmail.size() <= 160
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLogEntry(data) {
+      return data.actorUid is string && data.actorUid.size() >= 1 && data.actorUid.size() <= 128 && data.actorUid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.actorEmail is string && data.actorEmail.size() >= 3 && data.actorEmail.size() <= 160
+        && data.actorRole is string && data.actorRole in ['admin', 'bureaucrat']
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 64
+        && data.targetType is string && data.targetType in ['user', 'ip', 'session', 'system']
+        && data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 160
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 400
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSockpuppetSignal(data, signalId) {
+      return data.signalId is string
+        && data.signalId.size() >= 1
+        && data.signalId.size() <= 128
+        && data.signalId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.signalId == signalId
+        && data.signalType is string && data.signalType in ['ip', 'device']
+        && data.signalHash is string && data.signalHash.size() >= 4 && data.signalHash.size() <= 128
+        && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 && data.ownerUid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.isProtectedBureaucrat is bool
+        && data.flagged is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBlockAppealEntry(data, appealId) {
+      return data.appealId is string
+        && data.appealId.size() >= 1
+        && data.appealId.size() <= 128
+        && data.appealId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.appealId == appealId
+        && data.uid is string
+        && data.uid.size() >= 1
+        && data.uid.size() <= 128
+        && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.kind is string && data.kind in ['block_appeal', 'admin_contact']
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 1500
+        && data.status is string && data.status in ['open', 'reviewing', 'resolved', 'rejected']
+        && (!('adminResponse' in data) || (data.adminResponse is string && data.adminResponse.size() <= 600))
+        && (!('handledBy' in data) || (data.handledBy is string && data.handledBy.size() <= 160))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Existing Private Per-User Collections (strictly owner-only, E2E encrypted if enabled) ---
 
     match /users/{userId}/encryption/{profileId} {
       allow get: if isOwner(userId) && isValidId(userId) && isValidId(profileId) && (resource == null || existing().ownerId == request.auth.uid);
@@ -235,6 +391,197 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['encrypted', 'iv', 'ciphertext', 'appKind', 'title', 'payloadJson', 'sizeBytes', 'updatedAt']);
       allow delete: if isOwner(userId) && isValidId(userId) && isValidId(backupId) && existing().ownerId == request.auth.uid;
+    }
+
+    // --- Admin, Bureaucrat, CheckUser & Sockpuppet Governance Collections ---
+
+    match /userDirectory/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin() && existing().role in ['user', 'admin', 'bureaucrat'];
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserDirectoryEntry(incoming(), userId)
+        && incoming().keys().hasAll(['uid', 'email', 'displayName', 'role', 'status', 'loginCount', 'firstSeenAt', 'lastSeenAt', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'role', 'status', 'blockSource', 'autoBlockScore', 'autoBlockMatchedUid', 'sockpuppetExempt', 'blockReason', 'blockedBy', 'riskNote', 'lastIp', 'lastIpPrefix', 'lastIpHash', 'lastDeviceHash', 'lastUserAgent', 'loginCount', 'firstSeenAt', 'lastSeenAt', 'createdAt', 'updatedAt'])
+        && incoming().email == request.auth.token.email
+        && (
+          (isBootstrapBureaucrat() && incoming().role == 'bureaucrat' && incoming().status == 'active')
+          || (!isBootstrapBureaucrat()
+            && incoming().role == 'user'
+            && (!('sockpuppetExempt' in incoming()) || incoming().sockpuppetExempt == false)
+            && (incoming().status == 'active' || isValidAutoSockpuppetBlockPayload(incoming())))
+        )
+        && incoming().loginCount == 1
+        && incoming().firstSeenAt == request.time
+        && incoming().lastSeenAt == request.time
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidUserDirectoryEntry(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().firstSeenAt == existing().firstSeenAt
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        // Hard protection: neither protected bootstrap bureaucrat email can ever be blocked, suspended, or demoted
+        && (!isBootstrapBureaucratEmail(existing().email) || (incoming().status == 'active' && incoming().role == 'bureaucrat'))
+        && (
+          // Action 1a: Owner updates own profile/login telemetry only (cannot modify role/status/block/exemption)
+          (isOwner(userId)
+            && incoming().role == existing().role
+            && incoming().status == existing().status
+            && incoming().lastSeenAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'lastIp', 'lastIpPrefix', 'lastIpHash', 'lastDeviceHash', 'lastUserAgent', 'loginCount', 'lastSeenAt', 'updatedAt']))
+          ||
+          // Action 1b: Automated anti-sockpuppet lock on login for active, non-exempt regular users only
+          (isOwner(userId)
+            && !isBootstrapBureaucratEmail(existing().email)
+            && existing().role == 'user'
+            && existing().status == 'active'
+            && (!('sockpuppetExempt' in existing()) || existing().sockpuppetExempt == false)
+            && incoming().role == existing().role
+            && incoming().lastSeenAt == request.time
+            && isValidAutoSockpuppetBlockPayload(incoming())
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'lastIp', 'lastIpPrefix', 'lastIpHash', 'lastDeviceHash', 'lastUserAgent', 'loginCount', 'lastSeenAt', 'status', 'blockSource', 'autoBlockScore', 'autoBlockMatchedUid', 'blockReason', 'blockedBy', 'updatedAt']))
+          ||
+          // Action 1c: Automated lock when regular user attempts to disclose encryption password in appeal/contact
+          (isOwner(userId)
+            && !isBootstrapBureaucratEmail(existing().email)
+            && existing().role == 'user'
+            && existing().status in ['active', 'suspended']
+            && incoming().role == existing().role
+            && isValidAutoPasswordLeakBlockPayload(incoming())
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'blockSource', 'blockReason', 'blockedBy', 'updatedAt']))
+          ||
+          // Action 2: Admin moderates non-bureaucrat account status, sockpuppet exemption, and notes (cannot change role)
+          (isAdmin()
+            && existing().role != 'bureaucrat'
+            && !isBootstrapBureaucratEmail(existing().email)
+            && incoming().role == existing().role
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'blockSource', 'autoBlockScore', 'autoBlockMatchedUid', 'sockpuppetExempt', 'blockReason', 'blockedBy', 'riskNote', 'updatedAt']))
+          ||
+          // Action 3: Bureaucrat manages roles (non-bootstrap), status, sockpuppet exemption, and notes
+          (isBureaucrat()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'status', 'blockSource', 'autoBlockScore', 'autoBlockMatchedUid', 'sockpuppetExempt', 'blockReason', 'blockedBy', 'riskNote', 'updatedAt']))
+        );
+      allow delete: if false;
+    }
+
+    match /userSessions/{sessionId} {
+      allow get: if isValidId(sessionId) && isAdmin();
+      allow list: if isAdmin() && existing().uid != '';
+      allow create: if isVerifiedUser()
+        && isValidId(sessionId)
+        && isValidUserSessionLog(incoming(), sessionId)
+        && incoming().keys().hasAll(['sessionId', 'uid', 'email', 'displayName', 'ip', 'ipPrefix', 'ipHash', 'deviceHash', 'userAgent', 'createdAt'])
+        && incoming().keys().hasOnly(['sessionId', 'uid', 'email', 'displayName', 'ip', 'ipPrefix', 'ipHash', 'deviceHash', 'userAgent', 'screenSig', 'timezone', 'language', 'createdAt'])
+        && incoming().uid == request.auth.uid
+        && incoming().email == request.auth.token.email
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    match /sockpuppetSignals/{signalId} {
+      // Point-lookup by exact hashed key only (contains no raw IP and no email)
+      allow get: if isVerifiedUser() && isValidId(signalId);
+      allow list: if isAdmin() && existing().signalType in ['ip', 'device'];
+      allow create: if isVerifiedUser()
+        && isValidId(signalId)
+        && isValidSockpuppetSignal(incoming(), signalId)
+        && incoming().keys().hasAll(['signalId', 'signalType', 'signalHash', 'ownerUid', 'isProtectedBureaucrat', 'flagged', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['signalId', 'signalType', 'signalHash', 'ownerUid', 'isProtectedBureaucrat', 'flagged', 'createdAt', 'updatedAt'])
+        && incoming().ownerUid == request.auth.uid
+        && incoming().isProtectedBureaucrat == isBootstrapBureaucrat()
+        && (incoming().flagged == false || isAdmin())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(signalId)
+        && isValidSockpuppetSignal(incoming(), signalId)
+        && incoming().signalId == existing().signalId
+        && incoming().signalType == existing().signalType
+        && incoming().signalHash == existing().signalHash
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['flagged', 'updatedAt']))
+          ||
+          (existing().ownerUid == request.auth.uid
+            && incoming().ownerUid == existing().ownerUid
+            && incoming().isProtectedBureaucrat == existing().isProtectedBureaucrat
+            && incoming().flagged == existing().flagged
+            && incoming().diff(existing()).affectedKeys().hasOnly(['updatedAt']))
+        );
+      allow delete: if isAdmin() && isValidId(signalId);
+    }
+
+    match /ipFlags/{flagId} {
+      allow get: if isValidId(flagId) && isAdmin();
+      allow list: if isAdmin() && existing().status in ['watch', 'flagged', 'blocked'];
+      allow create: if isAdmin()
+        && isValidId(flagId)
+        && isValidIpFlagEntry(incoming())
+        && incoming().keys().hasAll(['ipOrPrefix', 'status', 'reason', 'createdBy', 'createdByEmail', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['ipOrPrefix', 'status', 'reason', 'createdBy', 'createdByEmail', 'createdAt', 'updatedAt'])
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdByEmail == request.auth.token.email
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(flagId)
+        && isValidIpFlagEntry(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdByEmail == existing().createdByEmail
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['ipOrPrefix', 'status', 'reason', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(flagId);
+    }
+
+    match /auditLogs/{logId} {
+      allow get: if isValidId(logId) && isAdmin();
+      allow list: if isAdmin() && existing().actorRole in ['admin', 'bureaucrat'];
+      allow create: if isAdmin()
+        && isValidId(logId)
+        && isValidAuditLogEntry(incoming())
+        && incoming().keys().hasAll(['actorUid', 'actorEmail', 'actorRole', 'action', 'targetType', 'targetId', 'summary', 'createdAt'])
+        && incoming().keys().hasOnly(['actorUid', 'actorEmail', 'actorRole', 'action', 'targetType', 'targetId', 'summary', 'createdAt'])
+        && incoming().actorUid == request.auth.uid
+        && incoming().actorEmail == request.auth.token.email
+        && (incoming().actorRole == 'bureaucrat' ? isBureaucrat() : isAdmin())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    match /blockAppeals/{appealId} {
+      allow get: if isValidId(appealId) && isVerifiedUser() && (isAdmin() || (resource != null && existing().uid == request.auth.uid));
+      allow list: if isVerifiedUser() && (isAdmin() || existing().uid == request.auth.uid) && existing().status in ['open', 'reviewing', 'resolved', 'rejected'];
+      allow create: if isVerifiedUser()
+        && isValidId(appealId)
+        && isValidBlockAppealEntry(incoming(), appealId)
+        && incoming().keys().hasAll(['appealId', 'uid', 'email', 'displayName', 'kind', 'message', 'status', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['appealId', 'uid', 'email', 'displayName', 'kind', 'message', 'status', 'createdAt', 'updatedAt'])
+        && incoming().uid == request.auth.uid
+        && incoming().email == request.auth.token.email
+        && incoming().status == 'open'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(appealId)
+        && isValidBlockAppealEntry(incoming(), appealId)
+        && incoming().appealId == existing().appealId
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().kind == existing().kind
+        && incoming().message == existing().message
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminResponse', 'handledBy', 'updatedAt']);
+      allow delete: if false;
     }
   }
 }

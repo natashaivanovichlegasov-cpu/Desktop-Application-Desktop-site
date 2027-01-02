@@ -45,6 +45,11 @@ import {
   saveEncryptionProfile,
   type EncryptionProfileRecord,
 } from './services/cloudSyncService';
+import {
+  isBootstrapBureaucratEmail,
+  syncUserDirectoryOnLogin,
+} from './services/adminService';
+import type { UserRole } from './lib/admin/sockpuppetEngine';
 import type {
   DesktopIconCoord,
   DesktopWindowState,
@@ -123,6 +128,9 @@ const SourceGameWindow = lazy(() =>
 const CloudSyncWindow = lazy(() =>
   import('./components/CloudSyncWindow').then((m) => ({ default: m.CloudSyncWindow }))
 );
+const AdminPanelWindow = lazy(() =>
+  import('./components/AdminPanelWindow').then((m) => ({ default: m.AdminPanelWindow }))
+);
 
 function userStorageKey(uid: string | null, suffix: string): string {
   if (!uid) return `wazzima_desktop_${suffix}`;
@@ -156,6 +164,7 @@ const WINDOW_DEFAULTS: Record<WindowKind, { title: string; w: number; h: number 
   console: { title: 'Console do Sistema', w: 880, h: 540 },
   properties: { title: 'Propriedades do Sistema', w: 660, h: 520 },
   cloudsync: { title: `Banco Firebase — ${DATABASE_DISPLAY_NAME}`, w: 940, h: 640 },
+  adminpanel: { title: 'Administração & CheckUser', w: 1120, h: 720 },
 };
 
 function loadIconCoordsForUser(uid: string | null): Record<string, { x: number; y: number }> {
@@ -242,6 +251,8 @@ export default function App() {
   const [encryptionProfile, setEncryptionProfile] = useState<EncryptionProfileRecord | null>(null);
   const [cryptoKey, setCryptoKey] = useState<CryptoKey | null>(null);
   const [desktopNotice, setDesktopNotice] = useState<string | null>(null);
+  const [userRole, setUserRole] = useState<UserRole>('user');
+  const [blockedReason, setBlockedReason] = useState<string | null>(null);
 
   const cloudHydratedRef = useRef(false);
   const saveTimerRef = useRef<number | null>(null);
@@ -327,6 +338,7 @@ export default function App() {
       setEncryptionProfile(null);
       setWindows([]);
       setDirtyMap({});
+      dirtyHandlersRef.current.clear();
       setActiveWindowId(null);
       setPendingCloseIds([]);
       setActiveMenu(null);
@@ -336,6 +348,8 @@ export default function App() {
       if (!u) {
         currentUidRef.current = null;
         setFirebaseUser(null);
+        setUserRole('user');
+        setBlockedReason(null);
         setLocalGalleryUserScope(null);
         setTheme('dark');
         setWallpaper('horizon');
@@ -347,14 +361,19 @@ export default function App() {
       if (!u.emailVerified) {
         currentUidRef.current = null;
         setFirebaseUser(null);
+        setUserRole('user');
+        setBlockedReason(null);
         setAuthError('Sua conta Google precisa ter um e-mail verificado para acessar seus dados.');
         setAuthPhase('signed_out');
         void signOutAccount();
         return;
       }
 
+      const bootstrap = isBootstrapBureaucratEmail(u.email);
       currentUidRef.current = u.uid;
       setFirebaseUser(u);
+      setUserRole(bootstrap ? 'bureaucrat' : 'user');
+      setBlockedReason(null);
       setLocalGalleryUserScope(u.uid);
 
       // Load per-user local preferences immediately before cloud hydration
@@ -365,14 +384,30 @@ export default function App() {
 
       void (async () => {
         try {
-          const profile = await loadEncryptionProfile(u.uid);
+          const [syncRes, profile] = await Promise.all([
+            syncUserDirectoryOnLogin(u),
+            loadEncryptionProfile(u.uid),
+          ]);
           if (currentUidRef.current !== u.uid) return;
+
+          setUserRole(bootstrap ? 'bureaucrat' : syncRes.role);
+          setEncryptionProfile(profile);
+
+          if (!bootstrap && (syncRes.status === 'blocked' || syncRes.status === 'suspended')) {
+            setBlockedReason(
+              syncRes.blockReason ||
+                (syncRes.status === 'blocked'
+                  ? 'Conta bloqueada pela administração.'
+                  : 'Conta temporariamente suspensa pela administração.')
+            );
+            setAuthPhase('blocked');
+            return;
+          }
+
           if (!profile) {
-            setEncryptionProfile(null);
             setAuthPhase('setup');
             return;
           }
-          setEncryptionProfile(profile);
           if (profile.enabled) {
             setAuthPhase('unlock');
             return;
@@ -479,6 +514,21 @@ export default function App() {
     } finally {
       setAuthBusy(false);
     }
+  }, []);
+
+  const handleForceBlocked = useCallback((reason: string) => {
+    setCryptoKey(null);
+    cloudHydratedRef.current = false;
+    setWindows([]);
+    setDirtyMap({});
+    dirtyHandlersRef.current.clear();
+    setActiveWindowId(null);
+    setPendingCloseIds([]);
+    setActiveMenu(null);
+    setSearchOpen(false);
+    setContextMenu(null);
+    setBlockedReason(reason);
+    setAuthPhase('blocked');
   }, []);
 
   const handleSetupWithEncryption = useCallback(
@@ -613,6 +663,8 @@ export default function App() {
     [firebaseUser, theme, wallpaper, iconCoords, appearancePrefs]
   );
 
+  const dirtyHandlersRef = useRef<Map<string, (dirty: boolean) => void>>(new Map());
+
   const setWindowDirty = useCallback((winId: string, dirty: boolean) => {
     setDirtyMap((prev) => {
       if (Boolean(prev[winId]) === dirty) return prev;
@@ -623,10 +675,28 @@ export default function App() {
     });
   }, []);
 
+  const getDirtyHandler = useCallback(
+    (winId: string) => {
+      let fn = dirtyHandlersRef.current.get(winId);
+      if (!fn) {
+        fn = (dirty: boolean) => setWindowDirty(winId, dirty);
+        dirtyHandlersRef.current.set(winId, fn);
+      }
+      return fn;
+    },
+    [setWindowDirty]
+  );
+
   const dirtyWindowIds = useMemo(() => Object.keys(dirtyMap), [dirtyMap]);
+
+  const isStaff = userRole === 'admin' || userRole === 'bureaucrat';
 
   const openWindow = useCallback(
     (kind: WindowKind, opts?: { initialPath?: string; shortcutId?: string }) => {
+      if (kind === 'adminpanel' && !isStaff) {
+        setDesktopNotice('Acesso restrito: apenas administradores e burocratas podem abrir o painel de gestão.');
+        return;
+      }
       logPromptwAction('window', `Abrir "${kind}"`, 'action');
       const nextZ = ++zCounterRef.current;
 
@@ -680,7 +750,7 @@ export default function App() {
         return [...prev, created];
       });
     },
-    []
+    [isStaff]
   );
 
   const focusWindow = useCallback((id: string) => {
@@ -711,7 +781,10 @@ export default function App() {
     setWindows((prev) => prev.filter((w) => !idSet.has(w.id)));
     setDirtyMap((prev) => {
       const next = { ...prev };
-      ids.forEach((id) => delete next[id]);
+      ids.forEach((id) => {
+        delete next[id];
+        dirtyHandlersRef.current.delete(id);
+      });
       return next;
     });
     setActiveWindowId((cur) => (cur && idSet.has(cur) ? null : cur));
@@ -907,7 +980,7 @@ export default function App() {
   };
 
   const renderWindowBody = (win: DesktopWindowState) => {
-    const onDirty = (dirty: boolean) => setWindowDirty(win.id, dirty);
+    const onDirty = getDirtyHandler(win.id);
     switch (win.kind) {
       case 'filebrowser':
         return <SystemExplorerWindow initialPath={win.initialPath} onOpenApp={openWindow} />;
@@ -1002,13 +1075,28 @@ export default function App() {
         return <YouTubeLiveWindow />;
       case 'sourcegame':
         return <SourceGameWindow />;
-      case 'cloudsync':
+      case 'cloudsync': {
+        const verifierProfile =
+          encryptionProfile?.enabled &&
+          encryptionProfile.saltBase64 &&
+          encryptionProfile.verifierIv &&
+          encryptionProfile.verifierCiphertext
+            ? {
+                saltBase64: encryptionProfile.saltBase64,
+                iterations: encryptionProfile.iterations ?? 210000,
+                verifierIv: encryptionProfile.verifierIv,
+                verifierCiphertext: encryptionProfile.verifierCiphertext,
+              }
+            : null;
         return (
           <CloudSyncWindow
             user={firebaseUser}
             authReady={authReady}
             cryptoKey={cryptoKey}
             encryptionEnabled={Boolean(encryptionProfile?.enabled)}
+            verifierProfile={verifierProfile}
+            callerRole={userRole}
+            onForceBlocked={handleForceBlocked}
             onEnableEncryption={handleEnableEncryptionLater}
             onSignOut={handleSignOut}
             theme={theme}
@@ -1020,15 +1108,34 @@ export default function App() {
             }}
           />
         );
+      }
+      case 'adminpanel':
+        if (!isStaff) return null;
+        return <AdminPanelWindow user={firebaseUser} callerRole={userRole} />;
     }
   };
 
   if (authPhase !== 'ready') {
+    const verifierProfile =
+      encryptionProfile?.enabled &&
+      encryptionProfile.saltBase64 &&
+      encryptionProfile.verifierIv &&
+      encryptionProfile.verifierCiphertext
+        ? {
+            saltBase64: encryptionProfile.saltBase64,
+            iterations: encryptionProfile.iterations ?? 210000,
+            verifierIv: encryptionProfile.verifierIv,
+            verifierCiphertext: encryptionProfile.verifierCiphertext,
+          }
+        : null;
     return (
       <AuthGateScreen
         phase={authPhase}
         user={firebaseUser}
         errorMessage={authError}
+        blockedReason={blockedReason}
+        verifierProfile={verifierProfile}
+        callerRole={userRole}
         busy={authBusy}
         onSignIn={handleGoogleSignIn}
         onSignOut={handleSignOut}
@@ -1090,7 +1197,9 @@ export default function App() {
           }
         }}
       >
-        {DEFAULT_DESKTOP_SHORTCUTS.map((sc) => {
+        {DEFAULT_DESKTOP_SHORTCUTS.filter(
+          (sc) => sc.actionKind !== 'adminpanel' || isStaff
+        ).map((sc) => {
           const pos = iconCoords[sc.id] ?? { x: sc.defaultX, y: sc.defaultY };
           const selected = selectedIconId === sc.id;
           return (
@@ -1182,6 +1291,7 @@ export default function App() {
         activeMenu={activeMenu}
         userEmail={firebaseUser?.email ?? null}
         encryptionActive={Boolean(encryptionProfile?.enabled && cryptoKey)}
+        isStaff={isStaff}
         onSignOut={() => void handleSignOut()}
         onClose={() => setActiveMenu(null)}
         onOpenApp={openWindow}
@@ -1191,6 +1301,7 @@ export default function App() {
 
       <GlobalSearchPopup
         open={searchOpen}
+        isStaff={isStaff}
         onClose={() => setSearchOpen(false)}
         onOpenApp={openWindow}
         onToggleTheme={() => toggleTheme()}

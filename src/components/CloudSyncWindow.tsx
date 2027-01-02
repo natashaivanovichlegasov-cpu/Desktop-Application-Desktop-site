@@ -11,15 +11,22 @@ import {
   LogOut,
   Plus,
   RefreshCw,
+  Send,
+  ShieldAlert,
   ShieldCheck,
   ShieldOff,
   Trash2,
 } from 'lucide-react';
+import type { BlockAppealView, UserRole } from '../lib/admin/sockpuppetEngine';
 import {
   ENCRYPTION_MIN_DIGITS,
   ENCRYPTION_MIN_PASSWORD_LENGTH,
+  PASSWORD_SHARING_FORBIDDEN_MESSAGE,
+  PASSWORD_SHARING_FORBIDDEN_TITLE,
   validateEncryptionPassword,
+  type EncryptionVerifierProfile,
 } from '../lib/cryptoBox';
+import { fetchOwnAppeals, submitBlockAppealOrContact } from '../services/adminService';
 import {
   DATABASE_DISPLAY_NAME,
   DATABASE_ID,
@@ -49,6 +56,9 @@ interface CloudSyncWindowProps {
   authReady: boolean;
   cryptoKey: CryptoKey | null;
   encryptionEnabled: boolean;
+  verifierProfile?: EncryptionVerifierProfile | null;
+  callerRole?: UserRole;
+  onForceBlocked?: (reason: string) => void;
   onEnableEncryption?: (password: string) => Promise<{ ok: boolean; error?: string; migrated?: number }>;
   onSignOut?: () => Promise<void>;
   theme: ThemeMode;
@@ -63,7 +73,7 @@ interface CloudSyncWindowProps {
   }) => void;
 }
 
-type TabId = 'overview' | 'notes' | 'backups' | 'paint';
+type TabId = 'overview' | 'notes' | 'backups' | 'paint' | 'contact';
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -76,6 +86,9 @@ export function CloudSyncWindow({
   authReady,
   cryptoKey,
   encryptionEnabled,
+  verifierProfile = null,
+  callerRole = 'user',
+  onForceBlocked,
   onEnableEncryption,
   onSignOut,
   theme,
@@ -92,6 +105,8 @@ export function CloudSyncWindow({
   const [notes, setNotes] = useState<CloudNoteRecord[]>([]);
   const [backups, setBackups] = useState<CloudBackupRecord[]>([]);
   const [paintAssets, setPaintAssets] = useState<CloudPaintAssetRecord[]>([]);
+  const [ownAppeals, setOwnAppeals] = useState<BlockAppealView[]>([]);
+  const [contactMessage, setContactMessage] = useState('');
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
 
   const [noteTitle, setNoteTitle] = useState('');
@@ -113,14 +128,16 @@ export function CloudSyncWindow({
     if (!user) return;
     setLoading(true);
     try {
-      const [n, b, p] = await Promise.all([
+      const [n, b, p, ap] = await Promise.all([
         listCloudNotes(user.uid, cryptoKey),
         listCloudBackups(user.uid, cryptoKey),
         listCloudPaintAssets(user.uid, cryptoKey),
+        fetchOwnAppeals(user.uid),
       ]);
       setNotes(n);
       setBackups(b);
       setPaintAssets(p);
+      setOwnAppeals(ap);
       setLastSyncedAt(new Date().toLocaleTimeString('pt-BR'));
     } catch (err) {
       notify('err', err instanceof Error ? err.message : 'Falha ao carregar dados da nuvem.');
@@ -129,6 +146,42 @@ export function CloudSyncWindow({
     }
   }, [user, cryptoKey]);
 
+  const handleSubmitAdminContact = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !contactMessage.trim()) return;
+    setBusy('contact');
+    try {
+      const outcome = await submitBlockAppealOrContact({
+        user,
+        callerRole,
+        kind: 'admin_contact',
+        message: contactMessage,
+        verifierProfile,
+        alreadyBlocked: false,
+      });
+      setContactMessage('');
+      if (outcome.status === 'password_leak_blocked') {
+        if (onForceBlocked) {
+          onForceBlocked(outcome.reason);
+          return;
+        }
+        notify('err', outcome.reason);
+        return;
+      }
+      if (outcome.status === 'password_leak_protected') {
+        notify('err', outcome.reason);
+        return;
+      }
+      notify('ok', 'Mensagem enviada com segurança para a administração.');
+      const updated = await fetchOwnAppeals(user.uid);
+      setOwnAppeals(updated);
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Não foi possível enviar sua mensagem.');
+    } finally {
+      setBusy(null);
+    }
+  };
+
   useEffect(() => {
     if (authReady && user) {
       void refreshAll();
@@ -136,6 +189,7 @@ export function CloudSyncWindow({
       setNotes([]);
       setBackups([]);
       setPaintAssets([]);
+      setOwnAppeals([]);
     }
   }, [authReady, user, refreshAll]);
 
@@ -491,13 +545,14 @@ export function CloudSyncWindow({
       ) : (
         <>
           {/* Tabs */}
-          <div className="flex shrink-0 items-center gap-1 border-b border-slate-200 bg-slate-100/70 px-4 py-1.5 dark:border-slate-800 dark:bg-slate-900/60">
+          <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-slate-200 bg-slate-100/70 px-4 py-1.5 dark:border-slate-800 dark:bg-slate-900/60">
             {(
               [
                 { id: 'overview', label: 'Visão Geral' },
                 { id: 'notes', label: `Notas (${notes.length})` },
                 { id: 'backups', label: `Backups (${backups.length})` },
                 { id: 'paint', label: `Paint na Nuvem (${paintAssets.length})` },
+                { id: 'contact', label: 'Contato Admin' },
               ] as Array<{ id: TabId; label: string }>
             ).map((t) => (
               <button
@@ -630,6 +685,9 @@ export function CloudSyncWindow({
                               esquecida. Nem mesmo o burocrata, administradores ou programadores
                               têm acesso à sua senha ou aos seus arquivos. Conforme a{' '}
                               <strong>LGPD</strong>, seus dados são restritos exclusivamente a você.
+                            </p>
+                            <p className="mt-1 font-semibold text-rose-700 dark:text-rose-200">
+                              {PASSWORD_SHARING_FORBIDDEN_TITLE}: {PASSWORD_SHARING_FORBIDDEN_MESSAGE}
                             </p>
                           </div>
                         </div>
@@ -948,6 +1006,89 @@ export function CloudSyncWindow({
                     ))}
                   </div>
                 )}
+              </div>
+            )}
+
+            {tab === 'contact' && (
+              <div className="space-y-4">
+                <div
+                  role="alert"
+                  className="flex items-start gap-2.5 rounded-xl border border-rose-300 bg-rose-50 p-3.5 text-[11px] leading-relaxed text-rose-950 dark:border-rose-500/45 dark:bg-rose-500/12 dark:text-rose-100"
+                >
+                  <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-rose-600 dark:text-rose-300" />
+                  <div>
+                    <p className="font-semibold text-rose-900 dark:text-rose-200">
+                      {PASSWORD_SHARING_FORBIDDEN_TITLE}
+                    </p>
+                    <p className="mt-0.5">{PASSWORD_SHARING_FORBIDDEN_MESSAGE}</p>
+                  </div>
+                </div>
+
+                <form
+                  onSubmit={(e) => void handleSubmitAdminContact(e)}
+                  className="space-y-3 rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900"
+                >
+                  <div>
+                    <h3 className="text-sm font-semibold">Contatar Administração / Burocratas</h3>
+                    <p className="mt-0.5 text-slate-600 dark:text-slate-400">
+                      Envie dúvidas, solicitações ou relatos. O conteúdo é verificado localmente
+                      antes do envio para impedir o vazamento acidental da sua senha de criptografia.
+                    </p>
+                  </div>
+                  <textarea
+                    rows={4}
+                    maxLength={1500}
+                    required
+                    value={contactMessage}
+                    onChange={(e) => setContactMessage(e.target.value)}
+                    placeholder="Escreva sua mensagem para a administração (nunca inclua sua senha de criptografia)..."
+                    className="w-full rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950"
+                  />
+                  <button
+                    type="submit"
+                    disabled={busy === 'contact' || !contactMessage.trim()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 font-medium text-white transition-colors hover:bg-sky-500 disabled:opacity-50"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                    <span>{busy === 'contact' ? 'Verificando e enviando...' : 'Enviar mensagem'}</span>
+                  </button>
+                </form>
+
+                <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+                  <h4 className="font-semibold">Suas mensagens enviadas ({ownAppeals.length})</h4>
+                  {ownAppeals.length === 0 ? (
+                    <p className="text-slate-500 dark:text-slate-400">
+                      Você ainda não enviou mensagens para a administração.
+                    </p>
+                  ) : (
+                    ownAppeals.map((a) => (
+                      <div
+                        key={a.appealId}
+                        className="rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950/60"
+                      >
+                        <div className="flex items-center justify-between gap-2 text-[10px] text-slate-500 dark:text-slate-400">
+                          <span className="font-semibold uppercase">
+                            {a.kind === 'block_appeal' ? 'Contestação de bloqueio' : 'Contato admin'} ·{' '}
+                            {a.status === 'open'
+                              ? 'Aberta'
+                              : a.status === 'reviewing'
+                                ? 'Em análise'
+                                : a.status === 'resolved'
+                                  ? 'Resolvida'
+                                  : 'Recusada'}
+                          </span>
+                          <span>{new Date(a.createdMs || Date.now()).toLocaleString('pt-BR')}</span>
+                        </div>
+                        <p className="mt-1 text-slate-800 dark:text-slate-200">{a.message}</p>
+                        {a.adminResponse && (
+                          <p className="mt-1.5 rounded border border-sky-200 bg-sky-50 px-2.5 py-1.5 text-sky-900 dark:border-sky-800 dark:bg-sky-950/50 dark:text-sky-200">
+                            <strong>Resposta ({a.handledBy || 'Admin'}):</strong> {a.adminResponse}
+                          </p>
+                        )}
+                      </div>
+                    ))
+                  )}
+                </div>
               </div>
             )}
           </div>

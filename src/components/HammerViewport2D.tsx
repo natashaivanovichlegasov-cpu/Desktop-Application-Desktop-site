@@ -2,10 +2,12 @@ import { useEffect, useRef, useState } from 'react';
 import {
   DEFAULT_VISGROUPS,
   buildSolidFaces,
+  extractEntityConnections,
   getSolidBounds,
   isEntityVisible,
   parseVec3String,
-  type BrushShape,
+  type CordonBounds,
+  type ExtendedBrushShape,
   type HammerMapDocument,
   type Vec3,
   type VisGroupFlags,
@@ -17,9 +19,10 @@ export interface HammerViewport2DProps {
   axis: OrthoAxis;
   doc: HammerMapDocument;
   gridSize: number;
-  activeTool: 'select' | 'block' | 'texture' | 'entity';
-  brushShape?: BrushShape;
+  activeTool: 'select' | 'block' | 'texture' | 'entity' | 'clip';
+  brushShape?: ExtendedBrushShape;
   visGroups?: VisGroupFlags;
+  cordon?: CordonBounds;
   selectedSolidId: number | null;
   selectedEntityId: number | null;
   onSelectSolid: (solidId: number | null) => void;
@@ -30,6 +33,7 @@ export interface HammerViewport2DProps {
   onMoveEntity: (entityId: number, delta: Vec3) => void;
   onCreateBox: (min: Vec3, max: Vec3) => void;
   onPlaceEntity?: (origin: Vec3) => void;
+  onClipLine?: (point: Vec3, normal: Vec3) => void;
 }
 
 const AXIS_LABELS: Record<OrthoAxis, { label: string; u: string; v: string }> = {
@@ -91,6 +95,7 @@ export function HammerViewport2D({
   activeTool,
   brushShape = 'box',
   visGroups = DEFAULT_VISGROUPS,
+  cordon,
   selectedSolidId,
   selectedEntityId,
   onSelectSolid,
@@ -101,6 +106,7 @@ export function HammerViewport2D({
   onMoveEntity,
   onCreateBox,
   onPlaceEntity,
+  onClipLine,
 }: HammerViewport2DProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -119,9 +125,15 @@ export function HammerViewport2D({
     u2: number;
     v2: number;
   } | null>(null);
+  const [draftClip, setDraftClip] = useState<{
+    u1: number;
+    v1: number;
+    u2: number;
+    v2: number;
+  } | null>(null);
 
   const dragRef = useRef<{
-    mode: 'pan' | 'move-solid' | 'resize-solid' | 'move-entity' | 'block';
+    mode: 'pan' | 'move-solid' | 'resize-solid' | 'move-entity' | 'block' | 'clip';
     startScreenX: number;
     startScreenY: number;
     startCx: number;
@@ -257,6 +269,43 @@ export function HammerViewport2D({
     ctx.moveTo(0, Math.round(oy) + 0.5);
     ctx.lineTo(size.w, Math.round(oy) + 0.5);
     ctx.stroke();
+
+    // Cordon Bounds dashed yellow box
+    if (cordon?.enabled) {
+      const [cu1, cv1] = projectTo2D(cordon.min, axis);
+      const [cu2, cv2] = projectTo2D(cordon.max, axis);
+      const [sx1, sy1] = worldToScreen(Math.min(cu1, cu2), Math.min(cv1, cv2));
+      const [sx2, sy2] = worldToScreen(Math.max(cu1, cu2), Math.max(cv1, cv2));
+      ctx.save();
+      ctx.setLineDash([7, 5]);
+      ctx.strokeStyle = 'rgba(250, 204, 21, 0.85)';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(sx1, sy1, sx2 - sx1, sy2 - sy1);
+      ctx.fillStyle = '#fde047';
+      ctx.font = '600 9px monospace';
+      ctx.fillText('CORDON', sx1 + 4, Math.max(12, sy1 - 4));
+      ctx.restore();
+    }
+
+    // Entity I/O target connections
+    const connections = extractEntityConnections(doc);
+    if (connections.length > 0) {
+      ctx.save();
+      ctx.setLineDash([4, 3]);
+      ctx.strokeStyle = 'rgba(192, 132, 252, 0.8)';
+      ctx.lineWidth = 1.25;
+      for (const link of connections) {
+        const [u1, v1] = projectTo2D(link.fromOrigin, axis);
+        const [u2, v2] = projectTo2D(link.toOrigin, axis);
+        const [sx1, sy1] = worldToScreen(u1, v1);
+        const [sx2, sy2] = worldToScreen(u2, v2);
+        ctx.beginPath();
+        ctx.moveTo(sx1, sy1);
+        ctx.lineTo(sx2, sy2);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
 
     // Draw solids
     const drawSolid = (solid: HammerMapDocument['solids'][number], selected: boolean) => {
@@ -397,6 +446,19 @@ export function HammerViewport2D({
           ctx.moveTo(rx, ry + rh);
           ctx.lineTo(rx + rw, ry);
           ctx.stroke();
+        } else if (brushShape === 'stairs') {
+          const steps = 6;
+          ctx.beginPath();
+          for (let i = 1; i < steps; i++) {
+            const frac = i / steps;
+            ctx.moveTo(rx, ry + rh * (1 - frac));
+            ctx.lineTo(rx + rw, ry + rh * (1 - frac));
+          }
+          ctx.stroke();
+        } else if (brushShape === 'arch') {
+          ctx.beginPath();
+          ctx.ellipse(rx + rw / 2, ry + rh, Math.max(4, rw / 2), Math.max(4, rh), 0, Math.PI, 0, false);
+          ctx.stroke();
         }
       }
       ctx.setLineDash([]);
@@ -407,7 +469,31 @@ export function HammerViewport2D({
       ctx.font = '600 11px monospace';
       ctx.fillText(`${wu} × ${wv} u`, rx + 6, Math.max(14, ry - 6));
     }
-  }, [axis, doc, gridSize, visGroups, brushShape, selectedSolidId, selectedEntityId, size, view, draftBox]);
+
+    // Draw active clipping plane line
+    if (draftClip) {
+      const [sx1, sy1] = worldToScreen(draftClip.u1, draftClip.v1);
+      const [sx2, sy2] = worldToScreen(draftClip.u2, draftClip.v2);
+      ctx.save();
+      ctx.setLineDash([6, 4]);
+      ctx.strokeStyle = '#f43f5e';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(sx1, sy1);
+      ctx.lineTo(sx2, sy2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#fb7185';
+      for (const [px, py] of [[sx1, sy1], [sx2, sy2]]) {
+        ctx.beginPath();
+        ctx.arc(px, py, 4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.font = '600 10px monospace';
+      ctx.fillText('CORTE', (sx1 + sx2) / 2 + 6, (sy1 + sy2) / 2 - 6);
+      ctx.restore();
+    }
+  }, [axis, doc, gridSize, visGroups, cordon, brushShape, selectedSolidId, selectedEntityId, size, view, draftBox, draftClip]);
 
   const fitViewToMap = () => {
     if (doc.solids.length === 0) {
@@ -483,6 +569,25 @@ export function HammerViewport2D({
       setDraftBox({ u1: su, v1: sv, u2: su, v2: sv });
       dragRef.current = {
         mode: 'block',
+        startScreenX: sx,
+        startScreenY: sy,
+        startCx: view.cx,
+        startCy: view.cy,
+        startU: su,
+        startV: sv,
+        appliedU: 0,
+        appliedV: 0,
+        targetId: null,
+      };
+      return;
+    }
+
+    if (activeTool === 'clip' && onClipLine) {
+      const su = snap(wu, gridSize);
+      const sv = snap(wv, gridSize);
+      setDraftClip({ u1: su, v1: sv, u2: su, v2: sv });
+      dragRef.current = {
+        mode: 'clip',
         startScreenX: sx,
         startScreenY: sy,
         startCx: view.cx,
@@ -630,7 +735,11 @@ export function HammerViewport2D({
         }
       }
       setHoverCursor(
-        activeTool === 'block' ? 'crosshair' : activeTool === 'entity' ? 'cell' : 'default'
+        activeTool === 'block' || activeTool === 'clip'
+          ? 'crosshair'
+          : activeTool === 'entity'
+            ? 'cell'
+            : 'default'
       );
       return;
     }
@@ -641,6 +750,13 @@ export function HammerViewport2D({
         cx: drag.startCx - (sx - drag.startScreenX) / prev.zoom,
         cy: drag.startCy - (sy - drag.startScreenY) / prev.zoom,
       }));
+    } else if (drag.mode === 'clip') {
+      setDraftClip({
+        u1: drag.startU,
+        v1: drag.startV,
+        u2: snap(wu, gridSize),
+        v2: snap(wv, gridSize),
+      });
     } else if (drag.mode === 'block') {
       setDraftBox({
         u1: drag.startU,
@@ -711,6 +827,20 @@ export function HammerViewport2D({
   const handlePointerUp = () => {
     const drag = dragRef.current;
     dragRef.current = null;
+    if (drag?.mode === 'clip' && draftClip) {
+      const du = draftClip.u2 - draftClip.u1;
+      const dv = draftClip.v2 - draftClip.v1;
+      const len2d = Math.hypot(du, dv);
+      const { u1, v1 } = draftClip;
+      setDraftClip(null);
+      if (len2d >= gridSize && onClipLine) {
+        const pt: Vec3 =
+          axis === 'top' ? [u1, -v1, 0] : axis === 'front' ? [u1, 0, -v1] : [0, u1, -v1];
+        const normal: Vec3 = unprojectDelta(-dv / len2d, du / len2d, axis);
+        onClipLine(pt, normal);
+      }
+      return;
+    }
     if (drag?.mode === 'block' && draftBox) {
       const minU = Math.min(draftBox.u1, draftBox.u2);
       const maxU = Math.max(draftBox.u1, draftBox.u2);

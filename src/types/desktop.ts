@@ -26,7 +26,8 @@ export type WindowKind =
   | 'taskmanager'
   | 'console'
   | 'properties'
-  | 'cloudsync';
+  | 'cloudsync'
+  | 'adminpanel';
 
 export interface DesktopWindowState {
   id: string;
@@ -74,7 +75,8 @@ export type ShortcutIconName =
   | 'activity'
   | 'terminal'
   | 'settings'
-  | 'database';
+  | 'database'
+  | 'shield';
 
 export interface DesktopShortcutDef {
   id: string;

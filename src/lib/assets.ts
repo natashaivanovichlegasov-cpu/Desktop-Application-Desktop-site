@@ -283,6 +283,16 @@ export const DEFAULT_DESKTOP_SHORTCUTS: DesktopShortcutDef[] = [
     defaultX: 448,
     defaultY: 24,
   },
+  {
+    id: 'app-adminpanel',
+    label: 'Administração',
+    description: 'Painel de administração, burocratas, checagem de IP, contas fantoches e gestão de usuários Google',
+    category: 'sistema',
+    icon: 'shield',
+    actionKind: 'adminpanel',
+    defaultX: 448,
+    defaultY: 126,
+  },
 ];
 
 export const CATEGORY_LABELS: Record<DesktopShortcutDef['category'], string> = {

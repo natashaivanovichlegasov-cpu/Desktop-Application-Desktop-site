@@ -152,16 +152,18 @@ export function PaintEditorWindow({
   cryptoKey = null,
 }: PaintEditorWindowProps) {
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+  const onDirtyChangeRef = useRef(onDirtyChange);
+  onDirtyChangeRef.current = onDirtyChange;
 
   useEffect(() => {
-    onDirtyChange?.(hasUnsavedChanges);
-  }, [hasUnsavedChanges, onDirtyChange]);
+    onDirtyChangeRef.current?.(hasUnsavedChanges);
+  }, [hasUnsavedChanges]);
 
   useEffect(() => {
     return () => {
-      onDirtyChange?.(false);
+      onDirtyChangeRef.current?.(false);
     };
-  }, [onDirtyChange]);
+  }, []);
 
   const [galleryAssets, setGalleryAssets] = useState<LocalGalleryAsset[]>(() => loadLocalGallery());
   const authorName = userId ? 'Conta Google' : 'Usuário Local';

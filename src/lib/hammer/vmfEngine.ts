@@ -1515,3 +1515,503 @@ export function parseSourceLightColor(raw?: string): { colorHex: string; intensi
   };
 }
 
+// ============================================================
+// Wave 3 Pro Hammer Tools: Rotate, Flip, Clip, Stairs, Arch,
+// UV Justify, Check for Problems (Alt+P), Cordon, OBJ Export
+// ============================================================
+
+export type TransformAxis = 'x' | 'y' | 'z';
+export type ClipKeepMode = 'front' | 'back' | 'both';
+export type UvJustifyMode = 'left' | 'right' | 'top' | 'bottom' | 'center';
+export type ExtendedBrushShape = BrushShape | 'stairs' | 'arch';
+
+export interface CordonBounds {
+  enabled: boolean;
+  min: Vec3;
+  max: Vec3;
+}
+
+export interface EntityConnectionLink {
+  fromId: number;
+  toId: number;
+  fromOrigin: Vec3;
+  toOrigin: Vec3;
+  label: string;
+}
+
+export interface MapProblemItem {
+  severity: 'error' | 'warn';
+  code: string;
+  title: string;
+  detail: string;
+  solidId?: number;
+  entityId?: number;
+}
+
+/** Rotates a solid 90 degrees clockwise around its own bounding-box center on axis X, Y, or Z. */
+export function rotateSolid90(solid: VmfSolid, axis: TransformAxis): VmfSolid {
+  const { center } = getSolidBounds(solid);
+  const rotVec = (v: Vec3): Vec3 => {
+    if (axis === 'z') return [v[1], -v[0], v[2]];
+    if (axis === 'x') return [v[0], -v[2], v[1]];
+    return [v[2], v[1], -v[0]];
+  };
+  const rotPt = (p: Vec3): Vec3 => {
+    const rel: Vec3 = [p[0] - center[0], p[1] - center[1], p[2] - center[2]];
+    const r = rotVec(rel);
+    return [r[0] + center[0], r[1] + center[1], r[2] + center[2]];
+  };
+
+  return {
+    ...solid,
+    sides: solid.sides.map((side) => {
+      const nu = rotVec([side.uaxis.x, side.uaxis.y, side.uaxis.z]);
+      const nv = rotVec([side.vaxis.x, side.vaxis.y, side.vaxis.z]);
+      return {
+        ...side,
+        plane: [rotPt(side.plane[0]), rotPt(side.plane[1]), rotPt(side.plane[2])] as [Vec3, Vec3, Vec3],
+        uaxis: { ...side.uaxis, x: nu[0], y: nu[1], z: nu[2] },
+        vaxis: { ...side.vaxis, x: nv[0], y: nv[1], z: nv[2] },
+      };
+    }),
+  };
+}
+
+/** Mirrors a solid across its bounding-box center while preserving outward face winding. */
+export function flipSolidAxis(solid: VmfSolid, axis: TransformAxis): VmfSolid {
+  const { center } = getSolidBounds(solid);
+  const flipPt = (p: Vec3): Vec3 => {
+    if (axis === 'x') return [center[0] * 2 - p[0], p[1], p[2]];
+    if (axis === 'y') return [p[0], center[1] * 2 - p[1], p[2]];
+    return [p[0], p[1], center[2] * 2 - p[2]];
+  };
+  const flipDir = (v: Vec3): Vec3 => {
+    if (axis === 'x') return [-v[0], v[1], v[2]];
+    if (axis === 'y') return [v[0], -v[1], v[2]];
+    return [v[0], v[1], -v[2]];
+  };
+
+  return {
+    ...solid,
+    sides: solid.sides.map((side) => {
+      // Mirroring reverses handedness, so swap p1 and p3 to keep outward plane normals
+      const p1 = flipPt(side.plane[2]);
+      const p2 = flipPt(side.plane[1]);
+      const p3 = flipPt(side.plane[0]);
+      const nu = flipDir([side.uaxis.x, side.uaxis.y, side.uaxis.z]);
+      const nv = flipDir([side.vaxis.x, side.vaxis.y, side.vaxis.z]);
+      return {
+        ...side,
+        plane: [p1, p2, p3] as [Vec3, Vec3, Vec3],
+        uaxis: { ...side.uaxis, x: nu[0], y: nu[1], z: nu[2] },
+        vaxis: { ...side.vaxis, x: nv[0], y: nv[1], z: nv[2] },
+      };
+    }),
+  };
+}
+
+function makeCapSideFromNormal(
+  sideId: number,
+  point: Vec3,
+  outwardNormal: Vec3,
+  material: string
+): VmfSide {
+  const n = normalize(outwardNormal);
+  const ref: Vec3 = Math.abs(n[2]) > 0.9 ? [1, 0, 0] : [0, 0, 1];
+  const uDir = normalize(cross(ref, n));
+  const vDir = normalize(cross(n, uDir));
+  // Clockwise when viewed from outside: (p2 - p1) x (p3 - p1) points inward (-n)
+  const p1 = point;
+  const p2 = add(point, mul(vDir, 64));
+  const p3 = add(point, mul(uDir, 64));
+  return {
+    id: sideId,
+    plane: [p1, p2, p3],
+    material,
+    uaxis: { x: Number(uDir[0].toFixed(4)), y: Number(uDir[1].toFixed(4)), z: Number(uDir[2].toFixed(4)), offset: 0, scale: 0.25 },
+    vaxis: { x: Number(vDir[0].toFixed(4)), y: Number(vDir[1].toFixed(4)), z: Number(vDir[2].toFixed(4)), offset: 0, scale: 0.25 },
+    rotation: 0,
+    lightmapscale: 16,
+    smoothingGroups: 0,
+  };
+}
+
+/**
+ * Hammer Clipping Tool: slices a convex solid by a world-space plane (point + normal).
+ * Returns 0, 1, or 2 valid convex solids depending on `keep` mode and intersection.
+ */
+export function clipSolidByWorldPlane(
+  solid: VmfSolid,
+  planePoint: Vec3,
+  planeNormal: Vec3,
+  keep: ClipKeepMode,
+  capMaterial: string,
+  startId: number
+): { solids: VmfSolid[]; nextId: number } {
+  const n = normalize(planeNormal);
+  if (len(n) < 0.5) return { solids: [solid], nextId: startId };
+
+  // Check if plane actually cuts across the solid's vertices
+  const faces = buildSolidFaces(solid, 256);
+  let hasFront = false;
+  let hasBack = false;
+  const dPlane = dot(n, planePoint);
+  for (const f of faces) {
+    for (const v of f.vertices) {
+      const dist = dot(n, v) - dPlane;
+      if (dist > 0.5) hasFront = true;
+      if (dist < -0.5) hasBack = true;
+    }
+  }
+  if (!hasFront || !hasBack) {
+    // Plane does not slice through the solid
+    if (keep === 'front' && !hasFront) return { solids: [], nextId: startId };
+    if (keep === 'back' && !hasBack) return { solids: [], nextId: startId };
+    return { solids: [solid], nextId: startId };
+  }
+
+  let next = startId;
+  const buildHalf = (outwardCapNormal: Vec3): VmfSolid | null => {
+    const cloned = cloneSolidWithNewIds(solid, next);
+    next = cloned.nextId;
+    const cap = makeCapSideFromNormal(next++, planePoint, outwardCapNormal, capMaterial);
+    const candidate: VmfSolid = {
+      ...cloned.solid,
+      sides: [...cloned.solid.sides, cap],
+    };
+    // Discard sides completely clipped away
+    const keptFaces = new Set(buildSolidFaces(candidate, 256).map((f) => f.sideId));
+    const prunedSides = candidate.sides.filter((s) => keptFaces.has(s.id));
+    if (prunedSides.length < 4) return null;
+    return { ...candidate, sides: prunedSides };
+  };
+
+  const results: VmfSolid[] = [];
+  if (keep === 'back' || keep === 'both') {
+    // Back half lies where dot(n, p) <= dPlane, so its cap outward normal is +n
+    const back = buildHalf(n);
+    if (back) results.push(back);
+  }
+  if (keep === 'front' || keep === 'both') {
+    // Front half lies where dot(n, p) >= dPlane, so its cap outward normal is -n
+    const front = buildHalf([-n[0], -n[1], -n[2]]);
+    if (front) results.push(front);
+  }
+  return { solids: results.length > 0 ? results : [solid], nextId: next };
+}
+
+/** Generates a staircase composed of `steps` stacked solid brushes within min..max. */
+export function createStairsSolids(
+  startId: number,
+  min: Vec3,
+  max: Vec3,
+  steps = 6,
+  material = 'dev/dev_concrete'
+): { solids: VmfSolid[]; nextId: number } {
+  const count = Math.max(2, Math.min(24, Math.round(steps)));
+  const [x1, y1, z1] = [Math.min(min[0], max[0]), Math.min(min[1], max[1]), Math.min(min[2], max[2])];
+  const [x2, y2, z2] = [Math.max(min[0], max[0]), Math.max(min[1], max[1]), Math.max(min[2], max[2])];
+  const spanY = Math.max(8, y2 - y1);
+  const spanZ = Math.max(8, z2 - z1);
+  const stepDepth = spanY / count;
+  const stepHeight = spanZ / count;
+
+  let next = startId;
+  const solids: VmfSolid[] = [];
+  for (let i = 0; i < count; i++) {
+    const sy1 = Math.round(y1 + i * stepDepth);
+    const sy2 = Math.round(i === count - 1 ? y2 : y1 + (i + 1) * stepDepth);
+    const sz2 = Math.round(i === count - 1 ? z2 : z1 + (i + 1) * stepHeight);
+    const solid = createBoxSolid(next, [x1, sy1, z1], [x2, sy2, sz2], material, next + 1);
+    next += 8;
+    solids.push(solid);
+  }
+  return { solids, nextId: next };
+}
+
+/** Generates a convex curved arch made of `segments` wedge brushes inside min..max. */
+export function createArchSolids(
+  startId: number,
+  min: Vec3,
+  max: Vec3,
+  segments = 8,
+  wallWidth = 24,
+  arcDegrees = 180,
+  material = 'dev/dev_brick'
+): { solids: VmfSolid[]; nextId: number } {
+  const count = Math.max(3, Math.min(24, Math.round(segments)));
+  const [x1, y1, z1] = [Math.min(min[0], max[0]), Math.min(min[1], max[1]), Math.min(min[2], max[2])];
+  const [x2, y2, z2] = [Math.max(min[0], max[0]), Math.max(min[1], max[1]), Math.max(min[2], max[2])];
+
+  const cx = (x1 + x2) / 2;
+  const outerRx = Math.max(24, (x2 - x1) / 2);
+  const outerRz = Math.max(24, z2 - z1);
+  const thickness = Math.max(4, Math.min(wallWidth, Math.min(outerRx, outerRz) - 8));
+  const innerRx = Math.max(8, outerRx - thickness);
+  const innerRz = Math.max(8, outerRz - thickness);
+  const totalRad = (Math.max(30, Math.min(360, arcDegrees)) * Math.PI) / 180;
+  const startAngle = Math.PI; // start left going up over top to right
+
+  let next = startId;
+  const solids: VmfSolid[] = [];
+  const makeSide = (sideId: number, plane: [Vec3, Vec3, Vec3], u: VmfAxis, v: VmfAxis): VmfSide => ({
+    id: sideId,
+    plane,
+    material,
+    uaxis: u,
+    vaxis: v,
+    rotation: 0,
+    lightmapscale: 16,
+    smoothingGroups: 0,
+  });
+
+  for (let i = 0; i < count; i++) {
+    const a0 = startAngle - (i / count) * totalRad;
+    const a1 = startAngle - ((i + 1) / count) * totalRad;
+    const pOut0: [number, number] = [cx + Math.cos(a0) * outerRx, z1 + Math.sin(a0) * outerRz];
+    const pOut1: [number, number] = [cx + Math.cos(a1) * outerRx, z1 + Math.sin(a1) * outerRz];
+    const pIn0: [number, number] = [cx + Math.cos(a0) * innerRx, z1 + Math.sin(a0) * innerRz];
+    const pIn1: [number, number] = [cx + Math.cos(a1) * innerRx, z1 + Math.sin(a1) * innerRz];
+
+    const midA = (a0 + a1) / 2;
+    const midR = (outerRx + innerRx) / 2;
+    const midRz = (outerRz + innerRz) / 2;
+    const centroid: Vec3 = [
+      cx + Math.cos(midA) * midR,
+      (y1 + y2) / 2,
+      z1 + Math.sin(midA) * midRz,
+    ];
+    // Valve Hammer convention: outward normal = cross(p2 - p0, p1 - p0)
+    const orientPlane = (p0: Vec3, p1: Vec3, p2: Vec3): [Vec3, Vec3, Vec3] => {
+      const e1 = sub(p2, p0);
+      const e2 = sub(p1, p0);
+      const outward = cross(e1, e2);
+      const toFace = sub(p0, centroid);
+      return dot(outward, toFace) >= 0 ? [p0, p1, p2] : [p0, p2, p1];
+    };
+
+    const id = next++;
+    const sides: VmfSide[] = [
+      // Back (-Y)
+      makeSide(next++, orientPlane([pOut1[0], y1, pOut1[1]], [pOut0[0], y1, pOut0[1]], [pIn0[0], y1, pIn0[1]]),
+        { x: 1, y: 0, z: 0, offset: 0, scale: 0.25 }, { x: 0, y: 0, z: -1, offset: 0, scale: 0.25 }),
+      // Front (+Y)
+      makeSide(next++, orientPlane([pOut0[0], y2, pOut0[1]], [pOut1[0], y2, pOut1[1]], [pIn1[0], y2, pIn1[1]]),
+        { x: 1, y: 0, z: 0, offset: 0, scale: 0.25 }, { x: 0, y: 0, z: -1, offset: 0, scale: 0.25 }),
+      // Outer rim
+      makeSide(next++, orientPlane([pOut0[0], y1, pOut0[1]], [pOut1[0], y1, pOut1[1]], [pOut1[0], y2, pOut1[1]]),
+        { x: 0, y: 1, z: 0, offset: 0, scale: 0.25 }, { x: 1, y: 0, z: 0, offset: 0, scale: 0.25 }),
+      // Inner rim
+      makeSide(next++, orientPlane([pIn1[0], y1, pIn1[1]], [pIn0[0], y1, pIn0[1]], [pIn0[0], y2, pIn0[1]]),
+        { x: 0, y: 1, z: 0, offset: 0, scale: 0.25 }, { x: 1, y: 0, z: 0, offset: 0, scale: 0.25 }),
+      // Radial cap a0
+      makeSide(next++, orientPlane([pIn0[0], y1, pIn0[1]], [pOut0[0], y1, pOut0[1]], [pOut0[0], y2, pOut0[1]]),
+        { x: 0, y: 1, z: 0, offset: 0, scale: 0.25 }, { x: 0, y: 0, z: -1, offset: 0, scale: 0.25 }),
+      // Radial cap a1
+      makeSide(next++, orientPlane([pOut1[0], y1, pOut1[1]], [pIn1[0], y1, pIn1[1]], [pIn1[0], y2, pIn1[1]]),
+        { x: 0, y: 1, z: 0, offset: 0, scale: 0.25 }, { x: 0, y: 0, z: -1, offset: 0, scale: 0.25 }),
+    ];
+    solids.push({ id, sides });
+  }
+  return { solids, nextId: next };
+}
+
+/** Hammer Face Edit Sheet Justify buttons (Left / Right / Top / Bottom / Center). */
+export function justifySideTexture(
+  solid: VmfSolid,
+  sideId: number,
+  align: UvJustifyMode,
+  texWidth = 256,
+  texHeight = 256
+): VmfSolid {
+  const faces = buildSolidFaces(solid, 1);
+  const face = faces.find((f) => f.sideId === sideId);
+  if (!face || face.vertices.length < 3) return solid;
+
+  return {
+    ...solid,
+    sides: solid.sides.map((side) => {
+      if (side.id !== sideId) return side;
+      let minU = Infinity,
+        maxU = -Infinity,
+        minV = Infinity,
+        maxV = -Infinity;
+      for (const v of face.vertices) {
+        const up = v[0] * side.uaxis.x + v[1] * side.uaxis.y + v[2] * side.uaxis.z;
+        const vp = v[0] * side.vaxis.x + v[1] * side.vaxis.y + v[2] * side.vaxis.z;
+        if (up < minU) minU = up;
+        if (up > maxU) maxU = up;
+        if (vp < minV) minV = vp;
+        if (vp > maxV) maxV = vp;
+      }
+      const us = side.uaxis.scale || 0.25;
+      const vs = side.vaxis.scale || 0.25;
+      let uOff = side.uaxis.offset;
+      let vOff = side.vaxis.offset;
+
+      if (align === 'left') uOff = -minU / us;
+      else if (align === 'right') uOff = texWidth - maxU / us;
+      else if (align === 'top') vOff = -minV / vs;
+      else if (align === 'bottom') vOff = texHeight - maxV / vs;
+      else if (align === 'center') {
+        uOff = texWidth / 2 - ((minU + maxU) / 2) / us;
+        vOff = texHeight / 2 - ((minV + maxV) / 2) / vs;
+      }
+
+      return {
+        ...side,
+        uaxis: { ...side.uaxis, offset: Number(uOff.toFixed(2)) },
+        vaxis: { ...side.vaxis, offset: Number(vOff.toFixed(2)) },
+      };
+    }),
+  };
+}
+
+/** Extracts visual connection arrows between entities using `target` / `targetname` keys. */
+export function extractEntityConnections(doc: HammerMapDocument): EntityConnectionLink[] {
+  const byTargetName = new Map<string, VmfEntity[]>();
+  for (const e of doc.entities) {
+    const tn = e.properties.targetname?.trim().toLowerCase();
+    if (!tn) continue;
+    const list = byTargetName.get(tn) ?? [];
+    list.push(e);
+    byTargetName.set(tn, list);
+  }
+  const links: EntityConnectionLink[] = [];
+  for (const src of doc.entities) {
+    const target = src.properties.target?.trim().toLowerCase();
+    if (!target) continue;
+    const dests = byTargetName.get(target);
+    if (!dests) continue;
+    const fromOrigin = parseVec3String(src.properties.origin, [0, 0, 0]);
+    for (const dst of dests) {
+      if (dst.id === src.id) continue;
+      links.push({
+        fromId: src.id,
+        toId: dst.id,
+        fromOrigin,
+        toOrigin: parseVec3String(dst.properties.origin, [0, 0, 0]),
+        label: target,
+      });
+    }
+  }
+  return links;
+}
+
+/** Hammer Alt+P "Check for Problems": validates solids, IDs, planes, and entities. */
+export function checkMapProblems(doc: HammerMapDocument): MapProblemItem[] {
+  const problems: MapProblemItem[] = [];
+  const seenSolidIds = new Set<number>();
+
+  const checkSolid = (solid: VmfSolid) => {
+    if (seenSolidIds.has(solid.id)) {
+      problems.push({
+        severity: 'error',
+        code: 'DUP_ID',
+        title: `ID de sólido duplicado (#${solid.id})`,
+        detail: 'IDs duplicados podem causar corrupção no arquivo VMF.',
+        solidId: solid.id,
+      });
+    }
+    seenSolidIds.add(solid.id);
+
+    const faces = buildSolidFaces(solid, 256);
+    if (faces.length < 4) {
+      problems.push({
+        severity: 'error',
+        code: 'INVALID_SOLID',
+        title: `Sólido inválido ou degenerado (#${solid.id})`,
+        detail: `Apenas ${faces.length} face(s) válida(s) gerada(s) (mínimo 4).`,
+        solidId: solid.id,
+      });
+      return;
+    }
+    const b = getSolidBounds(solid);
+    if (b.size[0] < 0.5 || b.size[1] < 0.5 || b.size[2] < 0.5) {
+      problems.push({
+        severity: 'warn',
+        code: 'THIN_SOLID',
+        title: `Sólido extremamente fino (#${solid.id})`,
+        detail: `Dimensões: ${b.size.map((n) => n.toFixed(1)).join(' × ')} u.`,
+        solidId: solid.id,
+      });
+    }
+  };
+
+  for (const s of doc.solids) checkSolid(s);
+  for (const e of doc.entities) {
+    if (e.solids) {
+      if (e.solids.length === 0) {
+        problems.push({
+          severity: 'warn',
+          code: 'EMPTY_BRUSH_ENT',
+          title: `Entidade brush vazia (${e.classname} #${e.id})`,
+          detail: 'Entidade sem sólidos associados.',
+          entityId: e.id,
+        });
+      }
+      for (const s of e.solids) checkSolid(s);
+    }
+    if (!e.classname?.trim()) {
+      problems.push({
+        severity: 'error',
+        code: 'NO_CLASSNAME',
+        title: `Entidade #${e.id} sem classname`,
+        detail: 'Defina uma classname válida (ex.: info_player_start).',
+        entityId: e.id,
+      });
+    }
+  }
+
+  return problems;
+}
+
+/** Exports all map brushes into a Wavefront .obj mesh ready for Blender / 3D DCC apps. */
+export function exportMapToObj(doc: HammerMapDocument): string {
+  const lines: string[] = [
+    `# Exported from Valve Hammer Online (Wazzima Desktop)`,
+    `# Map: ${doc.mapName}`,
+    '',
+  ];
+  let vertOffset = 1;
+  let uvOffset = 1;
+  let normOffset = 1;
+
+  const allSolids: Array<{ label: string; solid: VmfSolid }> = [
+    ...doc.solids.map((s) => ({ label: `world_solid_${s.id}`, solid: s })),
+    ...doc.entities.flatMap((e) =>
+      (e.solids || []).map((s) => ({ label: `${e.classname}_${e.id}_solid_${s.id}`, solid: s }))
+    ),
+  ];
+
+  for (const item of allSolids) {
+    const faces = buildSolidFaces(item.solid, 256);
+    if (faces.length === 0) continue;
+    lines.push(`o ${item.label}`);
+    let currentMat = '';
+    for (const face of faces) {
+      if (face.material !== currentMat) {
+        currentMat = face.material;
+        lines.push(`usemtl ${currentMat.replace(/[^a-zA-Z0-9_/-]/g, '_')}`);
+      }
+      const n = sourceToThree(face.normal);
+      lines.push(`vn ${n[0].toFixed(4)} ${n[1].toFixed(4)} ${n[2].toFixed(4)}`);
+      const nIdx = normOffset++;
+
+      const faceRefs: string[] = [];
+      for (let i = 0; i < face.vertices.length; i++) {
+        const p = sourceToThree(face.vertices[i]);
+        const uv = face.uvs[i];
+        lines.push(`v ${p[0].toFixed(3)} ${p[1].toFixed(3)} ${p[2].toFixed(3)}`);
+        lines.push(`vt ${uv[0].toFixed(4)} ${uv[1].toFixed(4)}`);
+        faceRefs.push(`${vertOffset++}/${uvOffset++}/${nIdx}`);
+      }
+      lines.push(`f ${faceRefs.join(' ')}`);
+    }
+    lines.push('');
+  }
+
+  return lines.join('\n');
+}
+
+

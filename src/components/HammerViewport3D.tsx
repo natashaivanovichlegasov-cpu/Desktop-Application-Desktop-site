@@ -5,12 +5,14 @@ import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment
 import {
   DEFAULT_VISGROUPS,
   buildSolidFaces,
+  extractEntityConnections,
   getSolidBounds,
   isEntityVisible,
   isMaterialVisible,
   parseSourceLightColor,
   parseVec3String,
   sourceToThree,
+  type CordonBounds,
   type HammerMapDocument,
   type VisGroupFlags,
   type VmfSolid,
@@ -19,6 +21,17 @@ import type { HammerTextureCache } from '../lib/hammer/textureCache';
 import type { HammerProjectFS } from '../lib/hammer/vpkReader';
 
 export type ViewportDisplayMode = 'textured' | 'shaded' | 'wireframe';
+export type SkyPreset = 'studio' | 'day' | 'sunset' | 'night';
+
+const SKY_PRESETS: Record<
+  SkyPreset,
+  { bg: string; fog: string; hemiTop: string; hemiBot: string; hemiInt: number; sunColor: string; sunInt: number }
+> = {
+  studio: { bg: '#131b26', fog: '#131b26', hemiTop: '#c7dcf5', hemiBot: '#3d372e', hemiInt: 0.85, sunColor: '#fff1d6', sunInt: 2.0 },
+  day: { bg: '#8bbce8', fog: '#b5d3f0', hemiTop: '#e0f2fe', hemiBot: '#736b5e', hemiInt: 1.05, sunColor: '#fff8e1', sunInt: 2.4 },
+  sunset: { bg: '#c97c5d', fog: '#d99573', hemiTop: '#fed7aa', hemiBot: '#3b2f35', hemiInt: 0.78, sunColor: '#ff9e66', sunInt: 2.1 },
+  night: { bg: '#090e1a', fog: '#090e1a', hemiTop: '#334e7d', hemiBot: '#111827', hemiInt: 0.55, sunColor: '#93c5fd', sunInt: 0.85 },
+};
 
 export interface HammerViewport3DProps {
   doc: HammerMapDocument;
@@ -26,6 +39,9 @@ export interface HammerViewport3DProps {
   textureCache: HammerTextureCache;
   fsRevision: number;
   displayMode: ViewportDisplayMode;
+  skyPreset?: SkyPreset;
+  wireOverlay?: boolean;
+  cordon?: CordonBounds;
   visGroups?: VisGroupFlags;
   previewLights?: boolean;
   showGrid?: boolean;
@@ -35,7 +51,7 @@ export interface HammerViewport3DProps {
   onSelectSolid: (solidId: number | null, sideId: number | null) => void;
   onSelectEntity: (entityId: number | null) => void;
   onPaintFace?: (solidId: number, sideId: number) => void;
-  activeTool: 'select' | 'block' | 'texture' | 'entity';
+  activeTool: 'select' | 'block' | 'texture' | 'entity' | 'clip';
   resetCameraSignal?: number;
   frameSelectionSignal?: number;
 }
@@ -136,6 +152,9 @@ export function HammerViewport3D({
   textureCache,
   fsRevision,
   displayMode,
+  skyPreset = 'studio',
+  wireOverlay = false,
+  cordon,
   visGroups = DEFAULT_VISGROUPS,
   previewLights = false,
   showGrid = true,
@@ -154,11 +173,14 @@ export function HammerViewport3D({
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
+  const hemiLightRef = useRef<THREE.HemisphereLight | null>(null);
+  const sunLightRef = useRef<THREE.DirectionalLight | null>(null);
   const brushGroupRef = useRef<THREE.Group | null>(null);
   const entityGroupRef = useRef<THREE.Group | null>(null);
   const lightPreviewGroupRef = useRef<THREE.Group | null>(null);
   const highlightGroupRef = useRef<THREE.Group | null>(null);
   const hoverGroupRef = useRef<THREE.Group | null>(null);
+  const extraGroupRef = useRef<THREE.Group | null>(null);
   const gridRef = useRef<THREE.GridHelper | null>(null);
   const axesRef = useRef<THREE.AxesHelper | null>(null);
   const requestRenderRef = useRef<() => void>(() => {});
@@ -225,9 +247,11 @@ export function HammerViewport3D({
 
     const hemi = new THREE.HemisphereLight('#c7dcf5', '#3d372e', 0.85);
     scene.add(hemi);
+    hemiLightRef.current = hemi;
 
     const sun = new THREE.DirectionalLight('#fff1d6', 2.0);
     sun.position.set(700, 1100, 640);
+    sunLightRef.current = sun;
     if (!isSoftware) {
       sun.castShadow = true;
       sun.shadow.mapSize.set(1024, 1024);
@@ -511,6 +535,10 @@ export function HammerViewport3D({
       disposeGroup(lightPreviewGroup, sharedMaterialsRef.current);
       disposeGroup(highlightGroup, sharedMaterialsRef.current);
       disposeGroup(hoverGroup, sharedMaterialsRef.current);
+      if (extraGroupRef.current) {
+        disposeGroup(extraGroupRef.current, sharedMaterialsRef.current);
+        extraGroupRef.current = null;
+      }
       shadedMat.dispose();
       wireMat.dispose();
       hoverMat.dispose();
@@ -602,7 +630,7 @@ export function HammerViewport3D({
       cache.clear();
     }
 
-    const visKey = `${visGroups.nodraw ? 1 : 0}${visGroups.clip ? 1 : 0}${visGroups.trigger ? 1 : 0}${visGroups.skybox ? 1 : 0}`;
+    const visKey = `${visGroups.nodraw ? 1 : 0}${visGroups.clip ? 1 : 0}${visGroups.trigger ? 1 : 0}${visGroups.skybox ? 1 : 0}${wireOverlay ? 'W' : ''}`;
     const visibleSolids: VmfSolid[] = [];
     if (visGroups.world) visibleSolids.push(...doc.solids);
     if (visGroups.brushEntities) {
@@ -656,6 +684,14 @@ export function HammerViewport3D({
         };
         solidGroup.add(mesh);
 
+        if (wireOverlay && displayMode !== 'wireframe') {
+          const edgeLines = new THREE.LineSegments(
+            new THREE.EdgesGeometry(geo),
+            new THREE.LineBasicMaterial({ color: '#0f172a', transparent: true, opacity: 0.45 })
+          );
+          solidGroup.add(edgeLines);
+        }
+
         if (displayMode === 'textured') {
           materialMeshes.push({ mesh, solid, sideId: face.sideId, material: face.material });
           const list = toResolve.get(face.material) ?? [];
@@ -701,7 +737,7 @@ export function HammerViewport3D({
     return () => {
       cancelled = true;
     };
-  }, [doc, projectFs, textureCache, fsRevision, displayMode, visGroups]);
+  }, [doc, projectFs, textureCache, fsRevision, displayMode, visGroups, wireOverlay]);
 
   // Rebuild point entity markers + optional dynamic light previews
   useEffect(() => {
@@ -914,10 +950,76 @@ export function HammerViewport3D({
     requestRenderRef.current();
   }, [doc, selectedSolidId, selectedSideId, selectedEntityId]);
 
+  // Apply sky preset lighting & fog
+  useEffect(() => {
+    const scene = sceneRef.current;
+    const hemi = hemiLightRef.current;
+    const sun = sunLightRef.current;
+    if (!scene || !hemi || !sun) return;
+    const cfg = SKY_PRESETS[skyPreset];
+    scene.background = new THREE.Color(cfg.bg);
+    scene.fog = new THREE.Fog(cfg.fog, 2000, 7000);
+    hemi.color.set(cfg.hemiTop);
+    hemi.groundColor.set(cfg.hemiBot);
+    hemi.intensity = cfg.hemiInt;
+    sun.color.set(cfg.sunColor);
+    sun.intensity = cfg.sunInt;
+    requestRenderRef.current();
+  }, [skyPreset]);
+
+  // Render Cordon Bounds cage & Entity I/O connection links
+  useEffect(() => {
+    const scene = sceneRef.current;
+    if (!scene) return;
+    if (!extraGroupRef.current) {
+      const g = new THREE.Group();
+      scene.add(g);
+      extraGroupRef.current = g;
+    }
+    const extraGroup = extraGroupRef.current;
+    disposeGroup(extraGroup, sharedMaterialsRef.current);
+
+    if (cordon?.enabled) {
+      const sx = Math.max(8, Math.abs(cordon.max[0] - cordon.min[0]));
+      const sy = Math.max(8, Math.abs(cordon.max[1] - cordon.min[1]));
+      const sz = Math.max(8, Math.abs(cordon.max[2] - cordon.min[2]));
+      const centerSrc: [number, number, number] = [
+        (cordon.min[0] + cordon.max[0]) / 2,
+        (cordon.min[1] + cordon.max[1]) / 2,
+        (cordon.min[2] + cordon.max[2]) / 2,
+      ];
+      const c = sourceToThree(centerSrc);
+      const boxGeo = new THREE.BoxGeometry(sx, sz, sy);
+      const edges = new THREE.LineSegments(
+        new THREE.EdgesGeometry(boxGeo),
+        new THREE.LineBasicMaterial({ color: '#facc15' })
+      );
+      boxGeo.dispose();
+      edges.position.set(c[0], c[1], c[2]);
+      extraGroup.add(edges);
+    }
+
+    const links = extractEntityConnections(doc);
+    if (links.length > 0) {
+      const pts: number[] = [];
+      for (const link of links) {
+        const a = sourceToThree(link.fromOrigin);
+        const b = sourceToThree(link.toOrigin);
+        pts.push(a[0], a[1], a[2], b[0], b[1], b[2]);
+      }
+      const lineGeo = new THREE.BufferGeometry();
+      lineGeo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+      extraGroup.add(new THREE.LineSegments(lineGeo, new THREE.LineBasicMaterial({ color: '#c084fc' })));
+    }
+
+    requestRenderRef.current();
+  }, [doc, cordon]);
+
   return (
     <div ref={containerRef} className="relative h-full w-full overflow-hidden bg-[#131b26]">
       <div className="pointer-events-none absolute left-2 top-2 rounded bg-slate-950/80 px-2 py-0.5 font-mono-wiki text-[10px] font-semibold uppercase tracking-wide text-amber-300">
         3D · {displayMode === 'textured' ? 'Texturizado' : displayMode === 'shaded' ? 'Sombreado' : 'Aramado'}
+        {wireOverlay && displayMode !== 'wireframe' ? ' + Grade' : ''}
         {previewLights ? ' · Luzes' : ''}
       </div>
       <div className="pointer-events-none absolute bottom-2 right-2 rounded bg-slate-950/75 px-2 py-0.5 font-mono-wiki text-[10px] text-slate-300">
