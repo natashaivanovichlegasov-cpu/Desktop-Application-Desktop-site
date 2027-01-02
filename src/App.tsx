@@ -979,6 +979,19 @@ export default function App() {
     });
   };
 
+  const verifierProfile =
+    encryptionProfile?.enabled &&
+    encryptionProfile.saltBase64 &&
+    encryptionProfile.verifierIv &&
+    encryptionProfile.verifierCiphertext
+      ? {
+          saltBase64: encryptionProfile.saltBase64,
+          iterations: encryptionProfile.iterations ?? 210000,
+          verifierIv: encryptionProfile.verifierIv,
+          verifierCiphertext: encryptionProfile.verifierCiphertext,
+        }
+      : null;
+
   const renderWindowBody = (win: DesktopWindowState) => {
     const onDirty = getDirtyHandler(win.id);
     switch (win.kind) {
@@ -1075,19 +1088,7 @@ export default function App() {
         return <YouTubeLiveWindow />;
       case 'sourcegame':
         return <SourceGameWindow />;
-      case 'cloudsync': {
-        const verifierProfile =
-          encryptionProfile?.enabled &&
-          encryptionProfile.saltBase64 &&
-          encryptionProfile.verifierIv &&
-          encryptionProfile.verifierCiphertext
-            ? {
-                saltBase64: encryptionProfile.saltBase64,
-                iterations: encryptionProfile.iterations ?? 210000,
-                verifierIv: encryptionProfile.verifierIv,
-                verifierCiphertext: encryptionProfile.verifierCiphertext,
-              }
-            : null;
+      case 'cloudsync':
         return (
           <CloudSyncWindow
             user={firebaseUser}
@@ -1108,26 +1109,19 @@ export default function App() {
             }}
           />
         );
-      }
       case 'adminpanel':
         if (!isStaff) return null;
-        return <AdminPanelWindow user={firebaseUser} callerRole={userRole} />;
+        return (
+          <AdminPanelWindow
+            user={firebaseUser}
+            callerRole={userRole}
+            accountVerifierProfile={verifierProfile}
+          />
+        );
     }
   };
 
   if (authPhase !== 'ready') {
-    const verifierProfile =
-      encryptionProfile?.enabled &&
-      encryptionProfile.saltBase64 &&
-      encryptionProfile.verifierIv &&
-      encryptionProfile.verifierCiphertext
-        ? {
-            saltBase64: encryptionProfile.saltBase64,
-            iterations: encryptionProfile.iterations ?? 210000,
-            verifierIv: encryptionProfile.verifierIv,
-            verifierCiphertext: encryptionProfile.verifierCiphertext,
-          }
-        : null;
     return (
       <AuthGateScreen
         phase={authPhase}

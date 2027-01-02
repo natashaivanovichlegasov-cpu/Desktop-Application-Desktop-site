@@ -7,6 +7,7 @@ import {
   evaluateAutoSockpuppetBlock,
   exportAuditCsv,
   exportUsersCsv,
+  getStaffUnlockCooldownSeconds,
   isProtectedBureaucratEmail,
   maskIpForPrivacy,
   scoreToSeverity,
@@ -15,6 +16,12 @@ import {
   type UserDirectoryView,
   type UserSessionView,
 } from '../../src/lib/admin/sockpuppetEngine';
+import {
+  createEncryptionSetup,
+  detectEncryptionPasswordLeak,
+  unlockWithPassword,
+  validateEncryptionPassword,
+} from '../../src/lib/cryptoBox';
 import {
   computeIpHash,
   deriveIpPrefix,
@@ -307,5 +314,54 @@ describe('Utilitários de IP do servidor (serverSecurity)', () => {
     expect(h1).toMatch(/^[0-9a-f]{32}$/);
     expect(h1).toBe(h2);
     expect(h1).not.toBe(h3);
+  });
+});
+
+describe('Senha Criptografada Adicional da Equipe (Burocratas e Administradores)', () => {
+  it('aplica cooldown progressivo após 3 tentativas incorretas de desbloqueio', () => {
+    expect(getStaffUnlockCooldownSeconds(0)).toBe(0);
+    expect(getStaffUnlockCooldownSeconds(1)).toBe(0);
+    expect(getStaffUnlockCooldownSeconds(2)).toBe(0);
+    expect(getStaffUnlockCooldownSeconds(3)).toBe(15);
+    expect(getStaffUnlockCooldownSeconds(4)).toBe(15);
+    expect(getStaffUnlockCooldownSeconds(5)).toBe(30);
+    expect(getStaffUnlockCooldownSeconds(6)).toBe(30);
+    expect(getStaffUnlockCooldownSeconds(7)).toBe(60);
+    expect(getStaffUnlockCooldownSeconds(12)).toBe(60);
+  });
+
+  it('rejeita senha fraca e verifica distinção e vazamento contra o verificador adicional', async () => {
+    expect(validateEncryptionPassword('Curta123').valid).toBe(false);
+    expect(validateEncryptionPassword('semmaiuscula12345').valid).toBe(false);
+    expect(validateEncryptionPassword('ApenasDois12').valid).toBe(false);
+
+    const mainPass = 'PrincipalForte2027';
+    const staffPass = 'EquipeAdicional987';
+    const mainSetup = await createEncryptionSetup(mainPass);
+    const staffSetup = await createEncryptionSetup(staffPass);
+
+    const mainVerifier = {
+      saltBase64: mainSetup.saltBase64,
+      iterations: mainSetup.iterations,
+      verifierIv: mainSetup.verifierIv,
+      verifierCiphertext: mainSetup.verifierCiphertext,
+    };
+    const staffVerifier = {
+      saltBase64: staffSetup.saltBase64,
+      iterations: staffSetup.iterations,
+      verifierIv: staffSetup.verifierIv,
+      verifierCiphertext: staffSetup.verifierCiphertext,
+    };
+
+    // Mesma senha principal coincide com o verificador principal (deve ser rejeitada como senha adicional)
+    expect((await unlockWithPassword(mainPass, mainVerifier)).ok).toBe(true);
+    // Senha adicional distinta não abre o verificador principal, apenas o adicional
+    expect((await unlockWithPassword(staffPass, mainVerifier)).ok).toBe(false);
+    expect((await unlockWithPassword(staffPass, staffVerifier)).ok).toBe(true);
+    expect((await unlockWithPassword(mainPass, staffVerifier)).ok).toBe(false);
+
+    // Detecção local Zero-Knowledge de vazamento da senha adicional em mensagens
+    expect(await detectEncryptionPasswordLeak(`minha senha é ${staffPass}`, staffVerifier)).toBe(true);
+    expect(await detectEncryptionPasswordLeak('mensagem segura sem credenciais', staffVerifier)).toBe(false);
   });
 });

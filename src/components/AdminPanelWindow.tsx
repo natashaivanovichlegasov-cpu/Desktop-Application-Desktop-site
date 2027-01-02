@@ -13,8 +13,10 @@ import {
   Flag,
   Globe,
   Info,
+  KeyRound,
   Loader2,
   Lock,
+  LockKeyhole,
   MessageSquare,
   RefreshCw,
   ScanSearch,
@@ -26,6 +28,7 @@ import {
   Trash2,
   UserCheck,
   Users,
+  X,
 } from 'lucide-react';
 import {
   analyzeSockpuppetClusters,
@@ -54,7 +57,10 @@ import {
   fetchIpFlags,
   fetchUserDirectory,
   fetchUserSessions,
+  getStaffUnlockCooldownSeconds,
+  loadStaffSecurityProfile,
   removeIpFlag,
+  saveStaffSecurityProfile,
   toggleSockpuppetExemption,
   updateBlockAppealStatus,
   updateManagedUserRiskNote,
@@ -62,12 +68,23 @@ import {
   updateManagedUserStatus,
   upsertIpFlag,
 } from '../services/adminService';
+import {
+  ENCRYPTION_MIN_DIGITS,
+  ENCRYPTION_MIN_PASSWORD_LENGTH,
+  PASSWORD_SHARING_FORBIDDEN_MESSAGE,
+  PASSWORD_SHARING_FORBIDDEN_TITLE,
+  unlockWithPassword,
+  validateEncryptionPassword,
+  type EncryptionVerifierProfile,
+} from '../lib/cryptoBox';
 
 type AdminTab = 'overview' | 'users' | 'ipcheck' | 'sockpuppets' | 'sockpuppet_blocks' | 'appeals' | 'audit';
+type StaffGateState = 'loading' | 'setup' | 'locked' | 'unlocked' | 'error';
 
 interface AdminPanelWindowProps {
   user: User | null;
   callerRole: UserRole;
+  accountVerifierProfile?: EncryptionVerifierProfile | null;
 }
 
 const ROLE_LABELS: Record<UserRole, string> = {
@@ -144,9 +161,31 @@ function triggerCsvDownload(csv: string, fileName: string) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export function AdminPanelWindow({ user, callerRole }: AdminPanelWindowProps) {
+export function AdminPanelWindow({ user, callerRole, accountVerifierProfile }: AdminPanelWindowProps) {
   const isAuthorized = callerRole === 'admin' || callerRole === 'bureaucrat';
   const isBureaucrat = callerRole === 'bureaucrat';
+
+  // Staff additional encrypted passphrase gate state (key strictly in memory)
+  const [staffGate, setStaffGate] = useState<StaffGateState>('loading');
+  const [staffProfile, setStaffProfile] = useState<EncryptionVerifierProfile | null>(null);
+  const [, setStaffCryptoKey] = useState<CryptoKey | null>(null);
+  const [staffPassInput, setStaffPassInput] = useState('');
+  const [staffConfirmInput, setStaffConfirmInput] = useState('');
+  const [showStaffPass, setShowStaffPass] = useState(false);
+  const [staffError, setStaffError] = useState<string | null>(null);
+  const [staffBusy, setStaffBusy] = useState(false);
+  const [failedUnlockCount, setFailedUnlockCount] = useState(0);
+  const [cooldownUntilMs, setCooldownUntilMs] = useState(0);
+  const [cooldownRemainingSec, setCooldownRemainingSec] = useState(0);
+
+  // Staff passphrase rotation modal state
+  const [showRotateModal, setShowRotateModal] = useState(false);
+  const [rotCurrent, setRotCurrent] = useState('');
+  const [rotNew, setRotNew] = useState('');
+  const [rotConfirm, setRotConfirm] = useState('');
+  const [showRotPass, setShowRotPass] = useState(false);
+  const [rotError, setRotError] = useState<string | null>(null);
+  const [rotBusy, setRotBusy] = useState(false);
 
   const [tab, setTab] = useState<AdminTab>('overview');
   const [maskIps, setMaskIps] = useState(false);
@@ -184,8 +223,49 @@ export function AdminPanelWindow({ user, callerRole }: AdminPanelWindowProps) {
 
   const displayIp = (ip: string | undefined) => (maskIps ? maskIpForPrivacy(ip) : ip || '—');
 
+  const checkStaffSecurityProfile = useCallback(async () => {
+    if (!isAuthorized || !user?.uid) {
+      setStaffProfile(null);
+      setStaffCryptoKey(null);
+      setStaffGate('locked');
+      return;
+    }
+    setStaffGate('loading');
+    setStaffError(null);
+    setStaffCryptoKey(null);
+    try {
+      const profile = await loadStaffSecurityProfile(user.uid);
+      setStaffProfile(profile);
+      setStaffGate(profile ? 'locked' : 'setup');
+    } catch {
+      setStaffError('Não foi possível consultar a proteção adicional da equipe no Firestore.');
+      setStaffGate('error');
+    }
+  }, [isAuthorized, user?.uid]);
+
+  useEffect(() => {
+    void checkStaffSecurityProfile();
+    return () => {
+      setStaffCryptoKey(null);
+    };
+  }, [checkStaffSecurityProfile]);
+
+  useEffect(() => {
+    if (cooldownUntilMs <= Date.now()) {
+      setCooldownRemainingSec(0);
+      return;
+    }
+    const tick = () => {
+      const rem = Math.max(0, Math.ceil((cooldownUntilMs - Date.now()) / 1000));
+      setCooldownRemainingSec(rem);
+    };
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [cooldownUntilMs]);
+
   const loadAllData = useCallback(async () => {
-    if (!isAuthorized) return;
+    if (!isAuthorized || staffGate !== 'unlocked') return;
     setLoading(true);
     setNotice(null);
     try {
@@ -211,11 +291,166 @@ export function AdminPanelWindow({ user, callerRole }: AdminPanelWindowProps) {
     } finally {
       setLoading(false);
     }
-  }, [isAuthorized]);
+  }, [isAuthorized, staffGate]);
 
   useEffect(() => {
-    void loadAllData();
-  }, [loadAllData]);
+    if (staffGate === 'unlocked') {
+      void loadAllData();
+    }
+  }, [staffGate, loadAllData]);
+
+  const handleLockAdminPanel = () => {
+    setStaffCryptoKey(null);
+    setStaffPassInput('');
+    setStaffConfirmInput('');
+    setShowStaffPass(false);
+    setStaffError(null);
+    setShowRotateModal(false);
+    setRotCurrent('');
+    setRotNew('');
+    setRotConfirm('');
+    setRotError(null);
+    setUsers([]);
+    setSessions([]);
+    setIpFlags([]);
+    setAuditLogs([]);
+    setAppeals([]);
+    setSelectedUser(null);
+    setNotice(null);
+    setStaffGate(staffProfile ? 'locked' : 'setup');
+  };
+
+  const handleSetupStaffPassphrase = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user) return;
+    setStaffError(null);
+    const check = validateEncryptionPassword(staffPassInput);
+    if (!check.valid) {
+      setStaffError(check.error || 'A senha adicional não atende aos requisitos mínimos.');
+      return;
+    }
+    if (staffPassInput !== staffConfirmInput) {
+      setStaffError('A confirmação da senha adicional não coincide.');
+      return;
+    }
+    setStaffBusy(true);
+    try {
+      const res = await saveStaffSecurityProfile({
+        actorUid: user.uid,
+        actorEmail: user.email || '',
+        actorRole: isBureaucrat ? 'bureaucrat' : 'admin',
+        newPassword: staffPassInput,
+        existingProfile: null,
+        accountVerifierProfile: accountVerifierProfile ?? null,
+      });
+      if (!res.ok) {
+        setStaffError(res.error);
+        return;
+      }
+      setStaffProfile(res.profile);
+      setStaffCryptoKey(res.key);
+      setStaffPassInput('');
+      setStaffConfirmInput('');
+      setShowStaffPass(false);
+      setFailedUnlockCount(0);
+      setCooldownUntilMs(0);
+      setStaffGate('unlocked');
+    } catch {
+      setStaffError('Não foi possível salvar a senha adicional criptografada. Verifique suas permissões.');
+    } finally {
+      setStaffBusy(false);
+    }
+  };
+
+  const handleUnlockStaffPanel = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!staffProfile) return;
+    if (cooldownUntilMs > Date.now()) {
+      const rem = Math.ceil((cooldownUntilMs - Date.now()) / 1000);
+      setStaffError(`Muitas tentativas incorretas. Aguarde ${rem}s para tentar novamente.`);
+      return;
+    }
+    if (!staffPassInput) {
+      setStaffError('Digite sua senha adicional criptografada.');
+      return;
+    }
+    setStaffError(null);
+    setStaffBusy(true);
+    try {
+      const res = await unlockWithPassword(staffPassInput, staffProfile);
+      if (!res.ok) {
+        const nextFails = failedUnlockCount + 1;
+        setFailedUnlockCount(nextFails);
+        const waitSec = getStaffUnlockCooldownSeconds(nextFails);
+        if (waitSec > 0) {
+          setCooldownUntilMs(Date.now() + waitSec * 1000);
+          setStaffError(`Senha adicional incorreta. Bloqueio temporário por ${waitSec}s após ${nextFails} tentativas.`);
+        } else {
+          setStaffError('Senha adicional criptografada incorreta.');
+        }
+        return;
+      }
+      setStaffCryptoKey(res.key);
+      setStaffPassInput('');
+      setShowStaffPass(false);
+      setFailedUnlockCount(0);
+      setCooldownUntilMs(0);
+      setStaffGate('unlocked');
+    } finally {
+      setStaffBusy(false);
+    }
+  };
+
+  const handleRotateStaffPassphrase = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !staffProfile) return;
+    setRotError(null);
+    if (!rotCurrent) {
+      setRotError('Informe a senha adicional atual.');
+      return;
+    }
+    const check = validateEncryptionPassword(rotNew);
+    if (!check.valid) {
+      setRotError(check.error || 'A nova senha adicional não atende aos requisitos mínimos.');
+      return;
+    }
+    if (rotNew !== rotConfirm) {
+      setRotError('A confirmação da nova senha não coincide.');
+      return;
+    }
+    setRotBusy(true);
+    try {
+      const res = await saveStaffSecurityProfile({
+        actorUid: user.uid,
+        actorEmail: user.email || '',
+        actorRole: isBureaucrat ? 'bureaucrat' : 'admin',
+        currentPassword: rotCurrent,
+        newPassword: rotNew,
+        existingProfile: staffProfile,
+        accountVerifierProfile: accountVerifierProfile ?? null,
+      });
+      if (!res.ok) {
+        setRotError(res.error);
+        return;
+      }
+      setStaffProfile(res.profile);
+      setStaffCryptoKey(res.key);
+      setRotCurrent('');
+      setRotNew('');
+      setRotConfirm('');
+      setShowRotPass(false);
+      setShowRotateModal(false);
+      setNotice({ kind: 'ok', text: 'Senha adicional criptografada atualizada com sucesso.' });
+      await loadAllData();
+    } catch {
+      setRotError('Não foi possível atualizar a senha adicional criptografada.');
+    } finally {
+      setRotBusy(false);
+    }
+  };
+
+  const staffStrength = useMemo(() => validateEncryptionPassword(staffPassInput), [staffPassInput]);
+  const rotStrength = useMemo(() => validateEncryptionPassword(rotNew), [rotNew]);
 
   const analysis = useMemo(
     () => analyzeSockpuppetClusters(users, sessions, ipFlags),
@@ -669,8 +904,166 @@ export function AdminPanelWindow({ user, callerRole }: AdminPanelWindowProps) {
     );
   }
 
+  if (staffGate === 'loading') {
+    return (
+      <div className="flex h-full flex-col items-center justify-center gap-3 bg-[#0e141f] p-8 text-center text-slate-200">
+        <Loader2 className="h-7 w-7 animate-spin text-amber-400" />
+        <p className="text-sm text-slate-300">Verificando proteção adicional criptografada da equipe...</p>
+      </div>
+    );
+  }
+
+  if (staffGate === 'error') {
+    return (
+      <div className="flex h-full flex-col items-center justify-center gap-3 bg-[#0e141f] p-8 text-center text-slate-200">
+        <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-rose-500/40 bg-rose-500/15 text-rose-300">
+          <AlertTriangle className="h-6 w-6" />
+        </div>
+        <h2 className="text-base font-semibold text-white">Falha ao verificar senha adicional</h2>
+        <p className="max-w-md text-xs text-slate-400">{staffError || 'Erro inesperado ao consultar seu perfil de segurança.'}</p>
+        <button
+          type="button"
+          onClick={() => void checkStaffSecurityProfile()}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-sky-600/60 bg-sky-950/60 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-900/60"
+        >
+          <RefreshCw className="h-3.5 w-3.5" />
+          Tentar novamente
+        </button>
+      </div>
+    );
+  }
+
+  if (staffGate === 'setup' || staffGate === 'locked') {
+    const isSetup = staffGate === 'setup';
+    return (
+      <div className="flex h-full min-h-0 flex-col items-center justify-center overflow-y-auto bg-[#0d131d] p-5 text-slate-100">
+        <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-[#121a27] p-5 shadow-2xl">
+          <div className="flex items-center gap-3">
+            <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-amber-500/40 bg-amber-500/15 text-amber-300">
+              {isSetup ? <KeyRound className="h-5 w-5" /> : <LockKeyhole className="h-5 w-5" />}
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-semibold text-white">
+                  {isSetup ? 'Configurar Senha Adicional da Equipe' : 'Painel Bloqueado por Senha Adicional'}
+                </h2>
+                <span className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${roleBadgeClass(callerRole)}`}>
+                  {ROLE_LABELS[callerRole]}
+                </span>
+              </div>
+              <p className="mt-0.5 text-[11px] text-slate-400">
+                {isSetup
+                  ? 'Crie uma senha criptografada exclusiva (AES-256-GCM + PBKDF2 210k), distinta da senha principal da conta.'
+                  : 'Digite sua senha criptografada adicional para desbloquear os dados administrativos e de CheckUser.'}
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-4 rounded-xl border border-rose-500/45 bg-rose-950/45 p-3 text-[11px] text-rose-100">
+            <div className="flex items-center gap-1.5 font-semibold text-rose-200">
+              <ShieldAlert className="h-4 w-4 shrink-0 text-rose-400" />
+              <span>{PASSWORD_SHARING_FORBIDDEN_TITLE}</span>
+            </div>
+            <p className="mt-1 leading-relaxed text-rose-200/90">
+              {PASSWORD_SHARING_FORBIDDEN_MESSAGE} Esta senha adicional é verificada apenas localmente no seu navegador e nunca pode ser recuperada caso esquecida.
+            </p>
+          </div>
+
+          <form
+            onSubmit={(e) => void (isSetup ? handleSetupStaffPassphrase(e) : handleUnlockStaffPanel(e))}
+            className="mt-4 space-y-3"
+          >
+            <div>
+              <label className="mb-1 block text-[11px] font-medium text-slate-300">
+                {isSetup ? 'Nova senha adicional criptografada' : 'Senha adicional criptografada'}
+              </label>
+              <div className="relative">
+                <input
+                  type={showStaffPass ? 'text' : 'password'}
+                  value={staffPassInput}
+                  onChange={(e) => setStaffPassInput(e.target.value)}
+                  autoComplete={isSetup ? 'new-password' : 'current-password'}
+                  placeholder={isSetup ? 'Mínimo 12 caracteres, maiús., minús. e 3 números' : 'Digite sua senha adicional...'}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 py-2 pl-3 pr-9 text-xs text-white focus:border-amber-500 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowStaffPass((v) => !v)}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
+                  title={showStaffPass ? 'Ocultar senha' : 'Mostrar senha'}
+                >
+                  {showStaffPass ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
+              </div>
+            </div>
+
+            {isSetup && (
+              <>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-300">
+                    Confirmar senha adicional
+                  </label>
+                  <input
+                    type={showStaffPass ? 'text' : 'password'}
+                    value={staffConfirmInput}
+                    onChange={(e) => setStaffConfirmInput(e.target.value)}
+                    autoComplete="new-password"
+                    placeholder="Repita a senha adicional..."
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white focus:border-amber-500 focus:outline-none"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5 rounded-lg border border-slate-800 bg-slate-950/60 p-2.5 text-[10px]">
+                  <span className={staffStrength.hasMinLength ? 'text-emerald-300' : 'text-slate-400'}>
+                    {staffStrength.hasMinLength ? '✓' : '•'} Mínimo {ENCRYPTION_MIN_PASSWORD_LENGTH} caracteres
+                  </span>
+                  <span className={staffStrength.hasUppercase ? 'text-emerald-300' : 'text-slate-400'}>
+                    {staffStrength.hasUppercase ? '✓' : '•'} 1+ letra maiúscula
+                  </span>
+                  <span className={staffStrength.hasLowercase ? 'text-emerald-300' : 'text-slate-400'}>
+                    {staffStrength.hasLowercase ? '✓' : '•'} 1+ letra minúscula
+                  </span>
+                  <span className={staffStrength.hasMinDigits ? 'text-emerald-300' : 'text-slate-400'}>
+                    {staffStrength.hasMinDigits ? '✓' : '•'} {ENCRYPTION_MIN_DIGITS}+ números ({staffStrength.digitCount})
+                  </span>
+                </div>
+              </>
+            )}
+
+            {!isSetup && cooldownRemainingSec > 0 && (
+              <div className="rounded-lg border border-amber-600/50 bg-amber-950/50 px-3 py-2 text-[11px] text-amber-200">
+                Aguarde <strong>{cooldownRemainingSec}s</strong> antes de tentar desbloquear novamente.
+              </div>
+            )}
+
+            {staffError && (
+              <div className="rounded-lg border border-rose-700/60 bg-rose-950/60 px-3 py-2 text-[11px] text-rose-200">
+                {staffError}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={staffBusy || (!isSetup && cooldownRemainingSec > 0)}
+              className="flex w-full items-center justify-center gap-2 rounded-lg bg-amber-500 px-3 py-2 text-xs font-semibold text-slate-950 transition-colors hover:bg-amber-400 disabled:opacity-50"
+            >
+              {staffBusy ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : isSetup ? (
+                <ShieldCheck className="h-4 w-4" />
+              ) : (
+                <LockKeyhole className="h-4 w-4" />
+              )}
+              {isSetup ? 'Salvar e Desbloquear Painel' : 'Desbloquear Painel'}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <div className="flex h-full min-h-0 flex-col bg-[#0d131d] text-slate-100">
+    <div className="relative flex h-full min-h-0 flex-col bg-[#0d131d] text-slate-100">
       {/* Header Bar */}
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-[#121a27] px-4 py-2.5">
         <div className="flex items-center gap-2.5">
@@ -690,7 +1083,31 @@ export function AdminPanelWindow({ user, callerRole }: AdminPanelWindowProps) {
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              setRotError(null);
+              setRotCurrent('');
+              setRotNew('');
+              setRotConfirm('');
+              setShowRotateModal(true);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-amber-700/60 bg-amber-950/50 px-2.5 py-1.5 text-[11px] font-medium text-amber-200 hover:bg-amber-900/50"
+            title="Trocar senha adicional criptografada da equipe"
+          >
+            <KeyRound className="h-3.5 w-3.5" />
+            Trocar Senha
+          </button>
+          <button
+            type="button"
+            onClick={handleLockAdminPanel}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-rose-700/60 bg-rose-950/50 px-2.5 py-1.5 text-[11px] font-medium text-rose-200 hover:bg-rose-900/50"
+            title="Bloquear painel imediatamente e limpar chave da memória"
+          >
+            <Lock className="h-3.5 w-3.5" />
+            Bloquear Painel
+          </button>
           <button
             type="button"
             onClick={() => setMaskIps((m) => !m)}
@@ -711,6 +1128,106 @@ export function AdminPanelWindow({ user, callerRole }: AdminPanelWindowProps) {
           </button>
         </div>
       </header>
+
+      {showRotateModal && (
+        <div className="absolute inset-0 z-30 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-md rounded-2xl border border-slate-700 bg-[#121a27] p-5 shadow-2xl">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <KeyRound className="h-4 w-4 text-amber-400" />
+                <h3 className="text-sm font-semibold text-white">Trocar Senha Adicional da Equipe</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowRotateModal(false)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="mt-1 text-[11px] text-slate-400">
+              Confirme sua senha adicional atual e defina uma nova senha criptografada distinta da senha principal da conta.
+            </p>
+            <form onSubmit={(e) => void handleRotateStaffPassphrase(e)} className="mt-3 space-y-2.5">
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-300">Senha adicional atual</label>
+                <div className="relative">
+                  <input
+                    type={showRotPass ? 'text' : 'password'}
+                    value={rotCurrent}
+                    onChange={(e) => setRotCurrent(e.target.value)}
+                    autoComplete="current-password"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 py-1.5 pl-3 pr-9 text-xs text-white focus:border-amber-500 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowRotPass((v) => !v)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
+                  >
+                    {showRotPass ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-300">Nova senha adicional</label>
+                <input
+                  type={showRotPass ? 'text' : 'password'}
+                  value={rotNew}
+                  onChange={(e) => setRotNew(e.target.value)}
+                  autoComplete="new-password"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white focus:border-amber-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-300">Confirmar nova senha adicional</label>
+                <input
+                  type={showRotPass ? 'text' : 'password'}
+                  value={rotConfirm}
+                  onChange={(e) => setRotConfirm(e.target.value)}
+                  autoComplete="new-password"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white focus:border-amber-500 focus:outline-none"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-1 rounded-lg border border-slate-800 bg-slate-950/60 p-2 text-[10px]">
+                <span className={rotStrength.hasMinLength ? 'text-emerald-300' : 'text-slate-400'}>
+                  {rotStrength.hasMinLength ? '✓' : '•'} {ENCRYPTION_MIN_PASSWORD_LENGTH}+ caracteres
+                </span>
+                <span className={rotStrength.hasUppercase ? 'text-emerald-300' : 'text-slate-400'}>
+                  {rotStrength.hasUppercase ? '✓' : '•'} 1+ maiúscula
+                </span>
+                <span className={rotStrength.hasLowercase ? 'text-emerald-300' : 'text-slate-400'}>
+                  {rotStrength.hasLowercase ? '✓' : '•'} 1+ minúscula
+                </span>
+                <span className={rotStrength.hasMinDigits ? 'text-emerald-300' : 'text-slate-400'}>
+                  {rotStrength.hasMinDigits ? '✓' : '•'} {ENCRYPTION_MIN_DIGITS}+ números ({rotStrength.digitCount})
+                </span>
+              </div>
+              {rotError && (
+                <div className="rounded-lg border border-rose-700/60 bg-rose-950/60 px-3 py-2 text-[11px] text-rose-200">
+                  {rotError}
+                </div>
+              )}
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowRotateModal(false)}
+                  className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={rotBusy}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400 disabled:opacity-50"
+                >
+                  {rotBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  Atualizar Senha
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* Tabs */}
       <nav className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-slate-800 bg-[#101723] px-3 py-1.5 text-xs">

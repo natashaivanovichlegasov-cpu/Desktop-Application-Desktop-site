@@ -614,3 +614,10 @@ export function exportAuditCsv(logs: AuditLogView[]): string {
   );
   return [header.map(csvEscapeCell).join(','), ...rows].join('\n');
 }
+
+export function getStaffUnlockCooldownSeconds(failedAttempts: number): number {
+  if (failedAttempts < 3) return 0;
+  if (failedAttempts < 5) return 15;
+  if (failedAttempts < 7) return 30;
+  return 60;
+}

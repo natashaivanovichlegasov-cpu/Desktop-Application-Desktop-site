@@ -7,8 +7,44 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // --- Core Primitives & Validation Helpers (No DB reads) ---
+
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidEmail(email) {
+      return email is string
+        && email.size() >= 5
+        && email.size() <= 160
+        && email.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$');
+    }
+
+    function isValidBase64Short(val, minLen, maxLen) {
+      return val is string
+        && val.size() >= minLen
+        && val.size() <= maxLen
+        && val.matches('^[A-Za-z0-9+/=]+$');
+    }
+
+    function isValidIpText(val, minLen) {
+      return val is string
+        && val.size() >= minLen
+        && val.size() <= 64
+        && val.matches('^[0-9a-fA-F.:/]*$');
+    }
+
+    function isValidHashText(val, minLen) {
+      return val is string
+        && val.size() >= minLen
+        && val.size() <= 128
+        && val.matches('^[a-zA-Z0-9_\\-]*$');
+    }
+
+    function isValidHttpsUrl(val) {
+      return val is string
+        && val.size() <= 500
+        && (val == '' || val.matches('^https://.*'));
     }
 
     function incoming() {
@@ -20,11 +56,19 @@ service cloud.firestore {
     }
 
     function isVerifiedUser() {
-      return request.auth != null && request.auth.token.email_verified == true;
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && isValidEmail(request.auth.token.email);
     }
 
     function isOwner(userId) {
       return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function emailMatchesAuth(email) {
+      return isVerifiedUser()
+        && isValidEmail(email)
+        && email.lower() == request.auth.token.email.lower();
     }
 
     // Protected Bootstrap Bureaucrats — strictly require email_verified == true
@@ -40,29 +84,51 @@ service cloud.firestore {
         && isBootstrapBureaucratEmail(request.auth.token.email);
     }
 
+    // --- Single-Lookup RBAC & Account Status Gates ---
+
+    function callerDirPath() {
+      return /databases/$(database)/documents/userDirectory/$(request.auth.uid);
+    }
+
     function getCallerRole() {
       return isBootstrapBureaucrat()
         ? 'bureaucrat'
-        : (exists(/databases/$(database)/documents/userDirectory/$(request.auth.uid))
-            ? get(/databases/$(database)/documents/userDirectory/$(request.auth.uid)).data.role
+        : (exists(callerDirPath())
+            ? get(callerDirPath()).data.role
             : 'user');
     }
 
+    function isAccountActive() {
+      return isVerifiedUser()
+        && (isBootstrapBureaucrat()
+          || !exists(callerDirPath())
+          || get(callerDirPath()).data.status == 'active');
+    }
+
+    // Blocked or suspended admins/bureaucrats immediately lose all privileged access
     function isBureaucrat() {
-      return isVerifiedUser() && (isBootstrapBureaucrat() || getCallerRole() == 'bureaucrat');
+      return isVerifiedUser()
+        && (isBootstrapBureaucrat()
+          || (exists(callerDirPath())
+            && get(callerDirPath()).data.status == 'active'
+            && get(callerDirPath()).data.role == 'bureaucrat'));
     }
 
     function isAdmin() {
-      return isVerifiedUser() && (isBureaucrat() || getCallerRole() == 'admin');
+      return isVerifiedUser()
+        && (isBootstrapBureaucrat()
+          || (exists(callerDirPath())
+            && get(callerDirPath()).data.status == 'active'
+            && get(callerDirPath()).data.role in ['admin', 'bureaucrat']));
     }
 
     function isValidOwnerField(data, userId) {
-      return data.ownerId is string
-        && data.ownerId.size() >= 1
-        && data.ownerId.size() <= 128
-        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
-        && data.ownerId == userId;
+      return isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid;
     }
+
+    // --- Entity Validation Blueprints (Anti-Update-Gap) ---
 
     function isValidEncryptionProfile(data, userId) {
       return isValidOwnerField(data, userId)
@@ -76,11 +142,21 @@ service cloud.firestore {
             && !('verifierIv' in data)
             && !('verifierCiphertext' in data))
           || (data.enabled == true
-            && data.saltBase64 is string && data.saltBase64.size() >= 16 && data.saltBase64.size() <= 128
+            && isValidBase64Short(data.saltBase64, 16, 128)
             && data.iterations is int && data.iterations >= 100000 && data.iterations <= 600000
-            && data.verifierIv is string && data.verifierIv.size() >= 8 && data.verifierIv.size() <= 64
-            && data.verifierCiphertext is string && data.verifierCiphertext.size() >= 16 && data.verifierCiphertext.size() <= 512)
+            && isValidBase64Short(data.verifierIv, 8, 64)
+            && isValidBase64Short(data.verifierCiphertext, 16, 512))
         );
+    }
+
+    function isValidStaffSecurityProfile(data, userId) {
+      return isValidOwnerField(data, userId)
+        && isValidBase64Short(data.saltBase64, 16, 128)
+        && data.iterations is int && data.iterations >= 100000 && data.iterations <= 600000
+        && isValidBase64Short(data.verifierIv, 8, 64)
+        && isValidBase64Short(data.verifierCiphertext, 16, 512)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
     }
 
     function isValidDesktopSettings(data, userId) {
@@ -91,10 +167,19 @@ service cloud.firestore {
         && data.createdAt is timestamp
         && data.updatedAt is timestamp
         && (
+          // Encrypted envelope strictly forbids leftover plaintext fields
           ('encrypted' in data && data.encrypted == true
-            && data.iv is string && data.iv.size() >= 8 && data.iv.size() <= 64
-            && data.ciphertext is string && data.ciphertext.size() >= 1 && data.ciphertext.size() <= 120000)
-          || ((!('encrypted' in data) || data.encrypted == false)
+            && isValidBase64Short(data.iv, 8, 64)
+            && data.ciphertext is string && data.ciphertext.size() >= 16 && data.ciphertext.size() <= 120000
+            && !('theme' in data)
+            && !('wallpaper' in data)
+            && !('iconCoordsJson' in data)
+            && !('appearanceJson' in data))
+          ||
+          // Plaintext mode strictly forbids leftover cipher fields
+          ((!('encrypted' in data) || data.encrypted == false)
+            && !('iv' in data)
+            && !('ciphertext' in data)
             && data.theme is string && data.theme in ['dark', 'light']
             && data.wallpaper is string && data.wallpaper in ['horizon', 'studio', 'slate', 'midnight']
             && (!('iconCoordsJson' in data) || (data.iconCoordsJson is string && data.iconCoordsJson.size() <= 16000))
@@ -111,9 +196,19 @@ service cloud.firestore {
         && data.updatedAt is timestamp
         && (
           ('encrypted' in data && data.encrypted == true
-            && data.iv is string && data.iv.size() >= 8 && data.iv.size() <= 64
-            && data.ciphertext is string && data.ciphertext.size() >= 1 && data.ciphertext.size() <= 750000)
-          || ((!('encrypted' in data) || data.encrypted == false)
+            && data.sizeBytes >= 1
+            && isValidBase64Short(data.iv, 8, 64)
+            && data.ciphertext is string && data.ciphertext.size() >= 16 && data.ciphertext.size() <= 750000
+            && !('title' in data)
+            && !('description' in data)
+            && !('category' in data)
+            && !('width' in data)
+            && !('height' in data)
+            && !('payloadJson' in data))
+          ||
+          ((!('encrypted' in data) || data.encrypted == false)
+            && !('iv' in data)
+            && !('ciphertext' in data)
             && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
             && data.description is string && data.description.size() <= 300
             && data.category is string && data.category.size() >= 1 && data.category.size() <= 40
@@ -129,9 +224,15 @@ service cloud.firestore {
         && data.updatedAt is timestamp
         && (
           ('encrypted' in data && data.encrypted == true
-            && data.iv is string && data.iv.size() >= 8 && data.iv.size() <= 64
-            && data.ciphertext is string && data.ciphertext.size() >= 1 && data.ciphertext.size() <= 320000)
-          || ((!('encrypted' in data) || data.encrypted == false)
+            && isValidBase64Short(data.iv, 8, 64)
+            && data.ciphertext is string && data.ciphertext.size() >= 16 && data.ciphertext.size() <= 320000
+            && !('title' in data)
+            && !('body' in data)
+            && !('category' in data))
+          ||
+          ((!('encrypted' in data) || data.encrypted == false)
+            && !('iv' in data)
+            && !('ciphertext' in data)
             && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
             && data.body is string && data.body.size() <= 200000
             && data.category is string && data.category.size() >= 1 && data.category.size() <= 40)
@@ -147,9 +248,16 @@ service cloud.firestore {
         && data.updatedAt is timestamp
         && (
           ('encrypted' in data && data.encrypted == true
-            && data.iv is string && data.iv.size() >= 8 && data.iv.size() <= 64
-            && data.ciphertext is string && data.ciphertext.size() >= 1 && data.ciphertext.size() <= 750000)
-          || ((!('encrypted' in data) || data.encrypted == false)
+            && data.sizeBytes >= 1
+            && isValidBase64Short(data.iv, 8, 64)
+            && data.ciphertext is string && data.ciphertext.size() >= 16 && data.ciphertext.size() <= 750000
+            && !('appKind' in data)
+            && !('title' in data)
+            && !('payloadJson' in data))
+          ||
+          ((!('encrypted' in data) || data.encrypted == false)
+            && !('iv' in data)
+            && !('ciphertext' in data)
             && data.appKind is string && data.appKind.size() >= 1 && data.appKind.size() <= 40
             && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
             && data.payloadJson is string && data.payloadJson.size() <= 700000)
@@ -157,27 +265,24 @@ service cloud.firestore {
     }
 
     function isValidUserDirectoryEntry(data, userId) {
-      return data.uid is string
-        && data.uid.size() >= 1
-        && data.uid.size() <= 128
-        && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+      return isValidId(data.uid)
         && data.uid == userId
-        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && isValidEmail(data.email)
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
-        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
+        && (!('photoURL' in data) || isValidHttpsUrl(data.photoURL))
         && data.role is string && data.role in ['user', 'admin', 'bureaucrat']
         && data.status is string && data.status in ['active', 'suspended', 'blocked']
         && (!('blockSource' in data) || (data.blockSource is string && data.blockSource in ['none', 'manual', 'auto_sockpuppet', 'auto_password_leak']))
         && (!('autoBlockScore' in data) || (data.autoBlockScore is int && data.autoBlockScore >= 0 && data.autoBlockScore <= 100))
-        && (!('autoBlockMatchedUid' in data) || (data.autoBlockMatchedUid is string && data.autoBlockMatchedUid.size() <= 128))
+        && (!('autoBlockMatchedUid' in data) || (isValidId(data.autoBlockMatchedUid) && data.autoBlockMatchedUid != userId))
         && (!('sockpuppetExempt' in data) || data.sockpuppetExempt is bool)
         && (!('blockReason' in data) || (data.blockReason is string && data.blockReason.size() <= 300))
         && (!('blockedBy' in data) || (data.blockedBy is string && data.blockedBy.size() <= 128))
         && (!('riskNote' in data) || (data.riskNote is string && data.riskNote.size() <= 400))
-        && (!('lastIp' in data) || (data.lastIp is string && data.lastIp.size() <= 64))
-        && (!('lastIpPrefix' in data) || (data.lastIpPrefix is string && data.lastIpPrefix.size() <= 64))
-        && (!('lastIpHash' in data) || (data.lastIpHash is string && data.lastIpHash.size() <= 128))
-        && (!('lastDeviceHash' in data) || (data.lastDeviceHash is string && data.lastDeviceHash.size() <= 128))
+        && (!('lastIp' in data) || isValidIpText(data.lastIp, 0))
+        && (!('lastIpPrefix' in data) || isValidIpText(data.lastIpPrefix, 0))
+        && (!('lastIpHash' in data) || isValidHashText(data.lastIpHash, 0))
+        && (!('lastDeviceHash' in data) || isValidHashText(data.lastDeviceHash, 0))
         && (!('lastUserAgent' in data) || (data.lastUserAgent is string && data.lastUserAgent.size() <= 260))
         && data.loginCount is int && data.loginCount >= 1 && data.loginCount <= 10000000
         && data.firstSeenAt is timestamp
@@ -201,22 +306,29 @@ service cloud.firestore {
         && 'blockedBy' in data && data.blockedBy == 'sistema-antivazamento';
     }
 
+    function isValidStaffBlockAttribution(nextData, prevData) {
+      return (nextData.status == 'active'
+          && (!('blockedBy' in nextData) || nextData.blockedBy == '')
+          && (!('blockSource' in nextData) || nextData.blockSource == 'none'))
+        || (nextData.status != 'active'
+          && (
+            !nextData.diff(prevData).affectedKeys().hasAny(['blockedBy'])
+            || (nextData.blockedBy is string && nextData.blockedBy.lower() == request.auth.token.email.lower())
+            || ('blockSource' in nextData && nextData.blockSource == 'auto_sockpuppet' && nextData.blockedBy == 'sistema-antifantoche')
+            || ('blockSource' in nextData && nextData.blockSource == 'auto_password_leak' && nextData.blockedBy == 'sistema-antivazamento')
+          ));
+    }
+
     function isValidUserSessionLog(data, sessionId) {
-      return data.sessionId is string
-        && data.sessionId.size() >= 1
-        && data.sessionId.size() <= 128
-        && data.sessionId.matches('^[a-zA-Z0-9_\\-]+$')
+      return isValidId(data.sessionId)
         && data.sessionId == sessionId
-        && data.uid is string
-        && data.uid.size() >= 1
-        && data.uid.size() <= 128
-        && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
-        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && isValidId(data.uid)
+        && isValidEmail(data.email)
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
-        && data.ip is string && data.ip.size() <= 64
-        && data.ipPrefix is string && data.ipPrefix.size() <= 64
-        && data.ipHash is string && data.ipHash.size() <= 128
-        && data.deviceHash is string && data.deviceHash.size() <= 128
+        && isValidIpText(data.ip, 0)
+        && isValidIpText(data.ipPrefix, 0)
+        && isValidHashText(data.ipHash, 0)
+        && isValidHashText(data.deviceHash, 0)
         && data.userAgent is string && data.userAgent.size() <= 260
         && (!('screenSig' in data) || (data.screenSig is string && data.screenSig.size() <= 64))
         && (!('timezone' in data) || (data.timezone is string && data.timezone.size() <= 64))
@@ -225,35 +337,35 @@ service cloud.firestore {
     }
 
     function isValidIpFlagEntry(data) {
-      return data.ipOrPrefix is string && data.ipOrPrefix.size() >= 3 && data.ipOrPrefix.size() <= 64
+      return isValidIpText(data.ipOrPrefix, 3)
         && data.status is string && data.status in ['watch', 'flagged', 'blocked']
         && data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 300
-        && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128 && data.createdBy.matches('^[a-zA-Z0-9_\\-]+$')
-        && data.createdByEmail is string && data.createdByEmail.size() >= 3 && data.createdByEmail.size() <= 160
+        && isValidId(data.createdBy)
+        && isValidEmail(data.createdByEmail)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     function isValidAuditLogEntry(data) {
-      return data.actorUid is string && data.actorUid.size() >= 1 && data.actorUid.size() <= 128 && data.actorUid.matches('^[a-zA-Z0-9_\\-]+$')
-        && data.actorEmail is string && data.actorEmail.size() >= 3 && data.actorEmail.size() <= 160
+      return isValidId(data.actorUid)
+        && isValidEmail(data.actorEmail)
         && data.actorRole is string && data.actorRole in ['admin', 'bureaucrat']
-        && data.action is string && data.action.size() >= 1 && data.action.size() <= 64
+        && data.action is string && data.action.matches('^[a-z0-9_]{2,64}$')
         && data.targetType is string && data.targetType in ['user', 'ip', 'session', 'system']
-        && data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 160
+        && data.targetId is string && data.targetId.matches('^[a-zA-Z0-9_\\-.:/]{1,160}$')
         && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 400
         && data.createdAt is timestamp;
     }
 
     function isValidSockpuppetSignal(data, signalId) {
-      return data.signalId is string
-        && data.signalId.size() >= 1
-        && data.signalId.size() <= 128
-        && data.signalId.matches('^[a-zA-Z0-9_\\-]+$')
+      return isValidId(data.signalId)
         && data.signalId == signalId
         && data.signalType is string && data.signalType in ['ip', 'device']
-        && data.signalHash is string && data.signalHash.size() >= 4 && data.signalHash.size() <= 128
-        && data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 && data.ownerUid.matches('^[a-zA-Z0-9_\\-]+$')
+        && isValidHashText(data.signalHash, 4)
+        // Bind signal document ID strictly to its type prefix and hash to prevent key poisoning
+        && ((data.signalType == 'ip' && data.signalId == 'ip_' + data.signalHash)
+          || (data.signalType == 'device' && data.signalId == 'dev_' + data.signalHash))
+        && isValidId(data.ownerUid)
         && data.isProtectedBureaucrat is bool
         && data.flagged is bool
         && data.createdAt is timestamp
@@ -261,70 +373,92 @@ service cloud.firestore {
     }
 
     function isValidBlockAppealEntry(data, appealId) {
-      return data.appealId is string
-        && data.appealId.size() >= 1
-        && data.appealId.size() <= 128
-        && data.appealId.matches('^[a-zA-Z0-9_\\-]+$')
+      return isValidId(data.appealId)
         && data.appealId == appealId
-        && data.uid is string
-        && data.uid.size() >= 1
-        && data.uid.size() <= 128
-        && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
-        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && isValidId(data.uid)
+        && isValidEmail(data.email)
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
         && data.kind is string && data.kind in ['block_appeal', 'admin_contact']
         && data.message is string && data.message.size() >= 1 && data.message.size() <= 1500
         && data.status is string && data.status in ['open', 'reviewing', 'resolved', 'rejected']
         && (!('adminResponse' in data) || (data.adminResponse is string && data.adminResponse.size() <= 600))
-        && (!('handledBy' in data) || (data.handledBy is string && data.handledBy.size() <= 160))
+        && (!('handledBy' in data) || isValidEmail(data.handledBy))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
-    // --- Existing Private Per-User Collections (strictly owner-only, E2E encrypted if enabled) ---
+    // --- Private Per-User Collections (strictly owner-only, singleton IDs hardened, writes require active account) ---
 
     match /users/{userId}/encryption/{profileId} {
-      allow get: if isOwner(userId) && isValidId(userId) && isValidId(profileId) && (resource == null || existing().ownerId == request.auth.uid);
+      allow get: if isOwner(userId) && isValidId(userId) && profileId == 'profile' && (resource == null || existing().ownerId == request.auth.uid);
       allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
       allow create: if isOwner(userId)
         && isValidId(userId)
-        && isValidId(profileId)
+        && profileId == 'profile'
         && isValidEncryptionProfile(incoming(), userId)
         && incoming().keys().hasAll(['ownerId', 'enabled', 'createdAt', 'updatedAt'])
         && incoming().keys().hasOnly(['ownerId', 'enabled', 'saltBase64', 'iterations', 'verifierIv', 'verifierCiphertext', 'createdAt', 'updatedAt'])
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && isAccountActive();
       allow update: if isOwner(userId)
         && isValidId(userId)
-        && isValidId(profileId)
+        && profileId == 'profile'
         && isValidEncryptionProfile(incoming(), userId)
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['enabled', 'saltBase64', 'iterations', 'verifierIv', 'verifierCiphertext', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['enabled', 'saltBase64', 'iterations', 'verifierIv', 'verifierCiphertext', 'updatedAt'])
+        && isAccountActive();
+      allow delete: if false;
+    }
+
+    match /users/{userId}/staffSecurity/{profileId} {
+      allow get: if isOwner(userId) && isValidId(userId) && profileId == 'passphrase' && isAdmin() && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && profileId == 'passphrase'
+        && isValidStaffSecurityProfile(incoming(), userId)
+        && incoming().keys().hasAll(['ownerId', 'saltBase64', 'iterations', 'verifierIv', 'verifierCiphertext', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['ownerId', 'saltBase64', 'iterations', 'verifierIv', 'verifierCiphertext', 'createdAt', 'updatedAt'])
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && isAdmin();
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && profileId == 'passphrase'
+        && isValidStaffSecurityProfile(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['saltBase64', 'iterations', 'verifierIv', 'verifierCiphertext', 'updatedAt'])
+        && isAdmin();
       allow delete: if false;
     }
 
     match /users/{userId}/settings/{settingId} {
-      allow get: if isOwner(userId) && isValidId(userId) && isValidId(settingId) && (resource == null || existing().ownerId == request.auth.uid);
+      allow get: if isOwner(userId) && isValidId(userId) && settingId == 'desktop' && (resource == null || existing().ownerId == request.auth.uid);
       allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
       allow create: if isOwner(userId)
         && isValidId(userId)
-        && isValidId(settingId)
+        && settingId == 'desktop'
         && isValidDesktopSettings(incoming(), userId)
         && incoming().keys().hasAll(['ownerId', 'databaseLabel', 'createdAt', 'updatedAt'])
         && incoming().keys().hasOnly(['ownerId', 'encrypted', 'iv', 'ciphertext', 'theme', 'wallpaper', 'databaseLabel', 'iconCoordsJson', 'appearanceJson', 'createdAt', 'updatedAt'])
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && isAccountActive();
       allow update: if isOwner(userId)
         && isValidId(userId)
-        && isValidId(settingId)
+        && settingId == 'desktop'
         && isValidDesktopSettings(incoming(), userId)
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['encrypted', 'iv', 'ciphertext', 'theme', 'wallpaper', 'databaseLabel', 'iconCoordsJson', 'appearanceJson', 'updatedAt']);
-      allow delete: if isOwner(userId) && isValidId(userId) && isValidId(settingId) && existing().ownerId == request.auth.uid;
+        && incoming().diff(existing()).affectedKeys().hasOnly(['encrypted', 'iv', 'ciphertext', 'theme', 'wallpaper', 'databaseLabel', 'iconCoordsJson', 'appearanceJson', 'updatedAt'])
+        && isAccountActive();
+      allow delete: if isOwner(userId) && isValidId(userId) && settingId == 'desktop' && existing().ownerId == request.auth.uid && isAccountActive();
     }
 
     match /users/{userId}/paintAssets/{assetId} {
@@ -337,7 +471,8 @@ service cloud.firestore {
         && incoming().keys().hasAll(['ownerId', 'sizeBytes', 'createdAt', 'updatedAt'])
         && incoming().keys().hasOnly(['ownerId', 'encrypted', 'iv', 'ciphertext', 'title', 'description', 'category', 'width', 'height', 'sizeBytes', 'payloadJson', 'createdAt', 'updatedAt'])
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && isAccountActive();
       allow update: if isOwner(userId)
         && isValidId(userId)
         && isValidId(assetId)
@@ -345,8 +480,9 @@ service cloud.firestore {
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['encrypted', 'iv', 'ciphertext', 'title', 'description', 'category', 'width', 'height', 'sizeBytes', 'payloadJson', 'updatedAt']);
-      allow delete: if isOwner(userId) && isValidId(userId) && isValidId(assetId) && existing().ownerId == request.auth.uid;
+        && incoming().diff(existing()).affectedKeys().hasOnly(['encrypted', 'iv', 'ciphertext', 'title', 'description', 'category', 'width', 'height', 'sizeBytes', 'payloadJson', 'updatedAt'])
+        && isAccountActive();
+      allow delete: if isOwner(userId) && isValidId(userId) && isValidId(assetId) && existing().ownerId == request.auth.uid && isAccountActive();
     }
 
     match /users/{userId}/cloudNotes/{noteId} {
@@ -359,7 +495,8 @@ service cloud.firestore {
         && incoming().keys().hasAll(['ownerId', 'createdAt', 'updatedAt'])
         && incoming().keys().hasOnly(['ownerId', 'encrypted', 'iv', 'ciphertext', 'title', 'body', 'category', 'createdAt', 'updatedAt'])
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && isAccountActive();
       allow update: if isOwner(userId)
         && isValidId(userId)
         && isValidId(noteId)
@@ -367,8 +504,9 @@ service cloud.firestore {
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['encrypted', 'iv', 'ciphertext', 'title', 'body', 'category', 'updatedAt']);
-      allow delete: if isOwner(userId) && isValidId(userId) && isValidId(noteId) && existing().ownerId == request.auth.uid;
+        && incoming().diff(existing()).affectedKeys().hasOnly(['encrypted', 'iv', 'ciphertext', 'title', 'body', 'category', 'updatedAt'])
+        && isAccountActive();
+      allow delete: if isOwner(userId) && isValidId(userId) && isValidId(noteId) && existing().ownerId == request.auth.uid && isAccountActive();
     }
 
     match /users/{userId}/cloudBackups/{backupId} {
@@ -381,7 +519,8 @@ service cloud.firestore {
         && incoming().keys().hasAll(['ownerId', 'sizeBytes', 'createdAt', 'updatedAt'])
         && incoming().keys().hasOnly(['ownerId', 'encrypted', 'iv', 'ciphertext', 'appKind', 'title', 'payloadJson', 'sizeBytes', 'createdAt', 'updatedAt'])
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && isAccountActive();
       allow update: if isOwner(userId)
         && isValidId(userId)
         && isValidId(backupId)
@@ -389,8 +528,9 @@ service cloud.firestore {
         && incoming().ownerId == existing().ownerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['encrypted', 'iv', 'ciphertext', 'appKind', 'title', 'payloadJson', 'sizeBytes', 'updatedAt']);
-      allow delete: if isOwner(userId) && isValidId(userId) && isValidId(backupId) && existing().ownerId == request.auth.uid;
+        && incoming().diff(existing()).affectedKeys().hasOnly(['encrypted', 'iv', 'ciphertext', 'appKind', 'title', 'payloadJson', 'sizeBytes', 'updatedAt'])
+        && isAccountActive();
+      allow delete: if isOwner(userId) && isValidId(userId) && isValidId(backupId) && existing().ownerId == request.auth.uid && isAccountActive();
     }
 
     // --- Admin, Bureaucrat, CheckUser & Sockpuppet Governance Collections ---
@@ -402,14 +542,29 @@ service cloud.firestore {
         && isValidId(userId)
         && isValidUserDirectoryEntry(incoming(), userId)
         && incoming().keys().hasAll(['uid', 'email', 'displayName', 'role', 'status', 'loginCount', 'firstSeenAt', 'lastSeenAt', 'createdAt', 'updatedAt'])
-        && incoming().keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'role', 'status', 'blockSource', 'autoBlockScore', 'autoBlockMatchedUid', 'sockpuppetExempt', 'blockReason', 'blockedBy', 'riskNote', 'lastIp', 'lastIpPrefix', 'lastIpHash', 'lastDeviceHash', 'lastUserAgent', 'loginCount', 'firstSeenAt', 'lastSeenAt', 'createdAt', 'updatedAt'])
-        && incoming().email == request.auth.token.email
+        && incoming().keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'role', 'status', 'blockSource', 'autoBlockScore', 'autoBlockMatchedUid', 'sockpuppetExempt', 'blockReason', 'blockedBy', 'lastIp', 'lastIpPrefix', 'lastIpHash', 'lastDeviceHash', 'lastUserAgent', 'loginCount', 'firstSeenAt', 'lastSeenAt', 'createdAt', 'updatedAt'])
+        && emailMatchesAuth(incoming().email)
         && (
-          (isBootstrapBureaucrat() && incoming().role == 'bureaucrat' && incoming().status == 'active')
+          (isBootstrapBureaucrat()
+            && incoming().role == 'bureaucrat'
+            && incoming().status == 'active'
+            && !('blockSource' in incoming())
+            && !('autoBlockScore' in incoming())
+            && !('autoBlockMatchedUid' in incoming())
+            && !('blockReason' in incoming())
+            && !('blockedBy' in incoming()))
           || (!isBootstrapBureaucrat()
             && incoming().role == 'user'
             && (!('sockpuppetExempt' in incoming()) || incoming().sockpuppetExempt == false)
-            && (incoming().status == 'active' || isValidAutoSockpuppetBlockPayload(incoming())))
+            && (
+              (incoming().status == 'active'
+                && (!('blockSource' in incoming()) || incoming().blockSource == 'none')
+                && !('autoBlockScore' in incoming())
+                && !('autoBlockMatchedUid' in incoming())
+                && !('blockReason' in incoming())
+                && !('blockedBy' in incoming()))
+              || isValidAutoSockpuppetBlockPayload(incoming())
+            ))
         )
         && incoming().loginCount == 1
         && incoming().firstSeenAt == request.time
@@ -427,11 +582,13 @@ service cloud.firestore {
         // Hard protection: neither protected bootstrap bureaucrat email can ever be blocked, suspended, or demoted
         && (!isBootstrapBureaucratEmail(existing().email) || (incoming().status == 'active' && incoming().role == 'bureaucrat'))
         && (
-          // Action 1a: Owner updates own profile/login telemetry only (cannot modify role/status/block/exemption)
+          // Action 1a: Owner updates own profile/login telemetry only (monotonic loginCount, cannot alter role/status/block/exemption)
           (isOwner(userId)
             && incoming().role == existing().role
             && incoming().status == existing().status
             && incoming().lastSeenAt == request.time
+            && (incoming().loginCount == existing().loginCount + 1
+              || (existing().loginCount >= 10000000 && incoming().loginCount == 10000000))
             && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'lastIp', 'lastIpPrefix', 'lastIpHash', 'lastDeviceHash', 'lastUserAgent', 'loginCount', 'lastSeenAt', 'updatedAt']))
           ||
           // Action 1b: Automated anti-sockpuppet lock on login for active, non-exempt regular users only
@@ -442,6 +599,8 @@ service cloud.firestore {
             && (!('sockpuppetExempt' in existing()) || existing().sockpuppetExempt == false)
             && incoming().role == existing().role
             && incoming().lastSeenAt == request.time
+            && (incoming().loginCount == existing().loginCount + 1
+              || (existing().loginCount >= 10000000 && incoming().loginCount == 10000000))
             && isValidAutoSockpuppetBlockPayload(incoming())
             && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'lastIp', 'lastIpPrefix', 'lastIpHash', 'lastDeviceHash', 'lastUserAgent', 'loginCount', 'lastSeenAt', 'status', 'blockSource', 'autoBlockScore', 'autoBlockMatchedUid', 'blockReason', 'blockedBy', 'updatedAt']))
           ||
@@ -454,15 +613,17 @@ service cloud.firestore {
             && isValidAutoPasswordLeakBlockPayload(incoming())
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'blockSource', 'blockReason', 'blockedBy', 'updatedAt']))
           ||
-          // Action 2: Admin moderates non-bureaucrat account status, sockpuppet exemption, and notes (cannot change role)
+          // Action 2: Active Admin moderates non-bureaucrat account status, sockpuppet exemption, and notes (cannot change role)
           (isAdmin()
             && existing().role != 'bureaucrat'
             && !isBootstrapBureaucratEmail(existing().email)
             && incoming().role == existing().role
+            && isValidStaffBlockAttribution(incoming(), existing())
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'blockSource', 'autoBlockScore', 'autoBlockMatchedUid', 'sockpuppetExempt', 'blockReason', 'blockedBy', 'riskNote', 'updatedAt']))
           ||
-          // Action 3: Bureaucrat manages roles (non-bootstrap), status, sockpuppet exemption, and notes
+          // Action 3: Active Bureaucrat manages roles (non-bootstrap), status, sockpuppet exemption, and notes
           (isBureaucrat()
+            && isValidStaffBlockAttribution(incoming(), existing())
             && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'status', 'blockSource', 'autoBlockScore', 'autoBlockMatchedUid', 'sockpuppetExempt', 'blockReason', 'blockedBy', 'riskNote', 'updatedAt']))
         );
       allow delete: if false;
@@ -477,7 +638,7 @@ service cloud.firestore {
         && incoming().keys().hasAll(['sessionId', 'uid', 'email', 'displayName', 'ip', 'ipPrefix', 'ipHash', 'deviceHash', 'userAgent', 'createdAt'])
         && incoming().keys().hasOnly(['sessionId', 'uid', 'email', 'displayName', 'ip', 'ipPrefix', 'ipHash', 'deviceHash', 'userAgent', 'screenSig', 'timezone', 'language', 'createdAt'])
         && incoming().uid == request.auth.uid
-        && incoming().email == request.auth.token.email
+        && emailMatchesAuth(incoming().email)
         && incoming().createdAt == request.time;
       allow update: if false;
       allow delete: if false;
@@ -496,13 +657,16 @@ service cloud.firestore {
         && incoming().isProtectedBureaucrat == isBootstrapBureaucrat()
         && (incoming().flagged == false || isAdmin())
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && isAccountActive();
       allow update: if isVerifiedUser()
         && isValidId(signalId)
         && isValidSockpuppetSignal(incoming(), signalId)
         && incoming().signalId == existing().signalId
         && incoming().signalType == existing().signalType
         && incoming().signalHash == existing().signalHash
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().isProtectedBureaucrat == existing().isProtectedBureaucrat
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
@@ -510,10 +674,9 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['flagged', 'updatedAt']))
           ||
           (existing().ownerUid == request.auth.uid
-            && incoming().ownerUid == existing().ownerUid
-            && incoming().isProtectedBureaucrat == existing().isProtectedBureaucrat
             && incoming().flagged == existing().flagged
-            && incoming().diff(existing()).affectedKeys().hasOnly(['updatedAt']))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['updatedAt'])
+            && isAccountActive())
         );
       allow delete: if isAdmin() && isValidId(signalId);
     }
@@ -527,7 +690,7 @@ service cloud.firestore {
         && incoming().keys().hasAll(['ipOrPrefix', 'status', 'reason', 'createdBy', 'createdByEmail', 'createdAt', 'updatedAt'])
         && incoming().keys().hasOnly(['ipOrPrefix', 'status', 'reason', 'createdBy', 'createdByEmail', 'createdAt', 'updatedAt'])
         && incoming().createdBy == request.auth.uid
-        && incoming().createdByEmail == request.auth.token.email
+        && emailMatchesAuth(incoming().createdByEmail)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isAdmin()
@@ -550,8 +713,8 @@ service cloud.firestore {
         && incoming().keys().hasAll(['actorUid', 'actorEmail', 'actorRole', 'action', 'targetType', 'targetId', 'summary', 'createdAt'])
         && incoming().keys().hasOnly(['actorUid', 'actorEmail', 'actorRole', 'action', 'targetType', 'targetId', 'summary', 'createdAt'])
         && incoming().actorUid == request.auth.uid
-        && incoming().actorEmail == request.auth.token.email
-        && (incoming().actorRole == 'bureaucrat' ? isBureaucrat() : isAdmin())
+        && emailMatchesAuth(incoming().actorEmail)
+        && incoming().actorRole == getCallerRole()
         && incoming().createdAt == request.time;
       allow update: if false;
       allow delete: if false;
@@ -566,7 +729,7 @@ service cloud.firestore {
         && incoming().keys().hasAll(['appealId', 'uid', 'email', 'displayName', 'kind', 'message', 'status', 'createdAt', 'updatedAt'])
         && incoming().keys().hasOnly(['appealId', 'uid', 'email', 'displayName', 'kind', 'message', 'status', 'createdAt', 'updatedAt'])
         && incoming().uid == request.auth.uid
-        && incoming().email == request.auth.token.email
+        && emailMatchesAuth(incoming().email)
         && incoming().status == 'open'
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
@@ -576,10 +739,14 @@ service cloud.firestore {
         && incoming().appealId == existing().appealId
         && incoming().uid == existing().uid
         && incoming().email == existing().email
+        && incoming().displayName == existing().displayName
         && incoming().kind == existing().kind
         && incoming().message == existing().message
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
+        // Terminal state lock: resolved/rejected appeals can only be reopened/altered by a bureaucrat
+        && (!(existing().status in ['resolved', 'rejected']) || isBureaucrat())
+        && (!('handledBy' in incoming()) || emailMatchesAuth(incoming().handledBy))
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminResponse', 'handledBy', 'updatedAt']);
       allow delete: if false;
     }

@@ -15,14 +15,18 @@ import {
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
+  createEncryptionSetup,
   detectEncryptionPasswordLeak,
   PASSWORD_LEAK_BLOCK_REASON,
+  unlockWithPassword,
+  validateEncryptionPassword,
   type EncryptionVerifierProfile,
 } from '../lib/cryptoBox';
 import {
   AUTO_BLOCK_SCORE_THRESHOLD,
   BOOTSTRAP_BUREAUCRAT_EMAILS,
   evaluateAutoSockpuppetBlock,
+  getStaffUnlockCooldownSeconds,
   isProtectedBureaucratEmail,
   type AccountStatus,
   type AppealKind,
@@ -39,7 +43,7 @@ import {
   type UserSessionView,
 } from '../lib/admin/sockpuppetEngine';
 
-export { BOOTSTRAP_BUREAUCRAT_EMAILS, isProtectedBureaucratEmail };
+export { BOOTSTRAP_BUREAUCRAT_EMAILS, getStaffUnlockCooldownSeconds, isProtectedBureaucratEmail };
 
 interface ClientIpInfo {
   ip: string;
@@ -892,17 +896,146 @@ export async function lockAccountForPasswordLeak(
 }
 
 /**
- * Submits a block appeal or admin contact message.
- * Runs local Zero-Knowledge verification BEFORE touching Firestore: if the
- * message contains the user's real encryption password, the message is NEVER
- * saved or transmitted, and regular user accounts are automatically blocked.
+ * Zero-Knowledge additional encrypted passphrase helpers for admins and bureaucrats.
+ * The passphrase itself never leaves browser memory; only PBKDF2 salt/iterations and
+ * an AES-256-GCM verifier are persisted under /users/{uid}/staffSecurity/passphrase.
  */
+export const STAFF_PASSPHRASE_DOC_ID = 'passphrase';
+
+export async function loadStaffSecurityProfile(uid: string): Promise<EncryptionVerifierProfile | null> {
+  const path = `users/${uid}/staffSecurity/${STAFF_PASSPHRASE_DOC_ID}`;
+  try {
+    const snap = await getDoc(doc(db, 'users', uid, 'staffSecurity', STAFF_PASSPHRASE_DOC_ID));
+    if (!snap.exists()) return null;
+    const data = snap.data() as Record<string, unknown>;
+    if (
+      typeof data.saltBase64 !== 'string' ||
+      typeof data.verifierIv !== 'string' ||
+      typeof data.verifierCiphertext !== 'string'
+    ) {
+      return null;
+    }
+    const iterations =
+      typeof data.iterations === 'number' &&
+      Number.isInteger(data.iterations) &&
+      data.iterations >= 100000 &&
+      data.iterations <= 600000
+        ? data.iterations
+        : 210000;
+    return {
+      saltBase64: data.saltBase64,
+      iterations,
+      verifierIv: data.verifierIv,
+      verifierCiphertext: data.verifierCiphertext,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function saveStaffSecurityProfile(params: {
+  actorUid: string;
+  actorEmail: string;
+  actorRole: 'admin' | 'bureaucrat';
+  newPassword: string;
+  currentPassword?: string;
+  existingProfile: EncryptionVerifierProfile | null;
+  accountVerifierProfile?: EncryptionVerifierProfile | null;
+}): Promise<
+  | { ok: true; profile: EncryptionVerifierProfile; key: CryptoKey }
+  | { ok: false; error: string }
+> {
+  const strength = validateEncryptionPassword(params.newPassword);
+  if (!strength.valid) {
+    return {
+      ok: false,
+      error: strength.error || 'A senha adicional não atende aos requisitos mínimos de segurança.',
+    };
+  }
+
+  if (params.existingProfile) {
+    if (!params.currentPassword) {
+      return { ok: false, error: 'Informe a senha adicional atual para realizar a troca.' };
+    }
+    const currentCheck = await unlockWithPassword(params.currentPassword, params.existingProfile);
+    if (!currentCheck.ok) {
+      return { ok: false, error: 'A senha adicional atual está incorreta.' };
+    }
+    if (params.currentPassword === params.newPassword) {
+      return { ok: false, error: 'A nova senha adicional deve ser diferente da senha atual.' };
+    }
+  }
+
+  if (params.accountVerifierProfile) {
+    const sameAsMain = await unlockWithPassword(params.newPassword, params.accountVerifierProfile);
+    if (sameAsMain.ok) {
+      return {
+        ok: false,
+        error: 'A senha adicional da equipe deve ser diferente da sua senha principal de criptografia.',
+      };
+    }
+  }
+
+  const setup = await createEncryptionSetup(params.newPassword);
+  const path = `users/${params.actorUid}/staffSecurity/${STAFF_PASSPHRASE_DOC_ID}`;
+  const docRef = doc(db, 'users', params.actorUid, 'staffSecurity', STAFF_PASSPHRASE_DOC_ID);
+  const isRotate = Boolean(params.existingProfile);
+
+  try {
+    if (isRotate) {
+      await updateDoc(docRef, {
+        saltBase64: setup.saltBase64,
+        iterations: setup.iterations,
+        verifierIv: setup.verifierIv,
+        verifierCiphertext: setup.verifierCiphertext,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(docRef, {
+        ownerId: params.actorUid,
+        saltBase64: setup.saltBase64,
+        iterations: setup.iterations,
+        verifierIv: setup.verifierIv,
+        verifierCiphertext: setup.verifierCiphertext,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    await writeAuditLog({
+      actorUid: params.actorUid,
+      actorEmail: params.actorEmail,
+      actorRole: params.actorRole,
+      action: isRotate ? 'staff_passphrase_rotate' : 'staff_passphrase_setup',
+      targetType: 'system',
+      targetId: params.actorUid,
+      summary: isRotate
+        ? `Senha criptografada adicional da equipe atualizada por ${params.actorEmail}.`
+        : `Senha criptografada adicional da equipe configurada por ${params.actorEmail}.`,
+    });
+
+    return {
+      ok: true,
+      profile: {
+        saltBase64: setup.saltBase64,
+        iterations: setup.iterations,
+        verifierIv: setup.verifierIv,
+        verifierCiphertext: setup.verifierCiphertext,
+      },
+      key: setup.key,
+    };
+  } catch (error) {
+    handleFirestoreError(error, isRotate ? OperationType.UPDATE : OperationType.CREATE, path);
+  }
+}
+
 export async function submitBlockAppealOrContact(params: {
   user: User;
   callerRole: UserRole;
   kind: AppealKind;
   message: string;
   verifierProfile: EncryptionVerifierProfile | null;
+  extraVerifierProfile?: EncryptionVerifierProfile | null;
   alreadyBlocked?: boolean;
 }): Promise<SubmitAppealOutcome> {
   const cleanMsg = params.message.trim().slice(0, 1500);
@@ -910,13 +1043,32 @@ export async function submitBlockAppealOrContact(params: {
     throw new Error('Digite uma mensagem antes de enviar.');
   }
 
-  const leaked = await detectEncryptionPasswordLeak(cleanMsg, params.verifierProfile);
+  const isStaffMember =
+    isProtectedBureaucratEmail(params.user.email) ||
+    params.callerRole === 'admin' ||
+    params.callerRole === 'bureaucrat';
+
+  let leaked = await detectEncryptionPasswordLeak(cleanMsg, params.verifierProfile);
+  if (!leaked) {
+    let staffVerifier = params.extraVerifierProfile ?? null;
+    if (!staffVerifier && isStaffMember) {
+      try {
+        staffVerifier = await loadStaffSecurityProfile(params.user.uid);
+      } catch {
+        staffVerifier = null;
+      }
+    }
+    if (staffVerifier) {
+      leaked = await detectEncryptionPasswordLeak(cleanMsg, staffVerifier);
+    }
+  }
+
   if (leaked) {
-    if (isProtectedBureaucratEmail(params.user.email) || params.callerRole === 'admin' || params.callerRole === 'bureaucrat') {
+    if (isStaffMember) {
       return {
         status: 'password_leak_protected',
         reason:
-          'Envio cancelado localmente: foi detectada sua senha de criptografia na mensagem. Nunca divulgue sua senha a ninguém. Como esta conta é protegida/administrativa, ela não foi bloqueada.',
+          'Envio cancelado localmente: foi detectada sua senha de criptografia ou senha adicional da equipe na mensagem. Nunca divulgue suas senhas a ninguém. Como esta conta é protegida/administrativa, ela não foi bloqueada.',
       };
     }
 

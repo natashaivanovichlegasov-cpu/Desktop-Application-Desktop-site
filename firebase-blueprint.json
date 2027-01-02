@@ -368,6 +368,46 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["appealId", "uid", "email", "displayName", "kind", "message", "status", "createdAt", "updatedAt"]
+    },
+    "StaffSecurityProfile": {
+      "title": "StaffSecurityProfile",
+      "description": "Verificador criptográfico (PBKDF2 + AES-256-GCM) da senha adicional obrigatória para burocratas e administradores acessarem o Painel de Administração (nunca armazena a senha em texto puro).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "saltBase64": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 128
+        },
+        "iterations": {
+          "type": "integer"
+        },
+        "verifierIv": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 64
+        },
+        "verifierCiphertext": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 512
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "saltBase64", "iterations", "verifierIv", "verifierCiphertext", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -414,6 +454,10 @@
     "/blockAppeals/{appealId}": {
       "schema": { "$ref": "#/entities/BlockAppeal" },
       "description": "Contestações de bloqueio e mensagens de contato enviadas pelos usuários à administração."
+    },
+    "/users/{userId}/staffSecurity/{profileId}": {
+      "schema": { "$ref": "#/entities/StaffSecurityProfile" },
+      "description": "Senha criptografada adicional exclusiva de burocratas e administradores (somente salt, iterações PBKDF2 e verificador AES-GCM)."
     }
   }
 }
